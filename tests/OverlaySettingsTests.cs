@@ -211,7 +211,7 @@ namespace CodexUsageOverlay
                 string path = Path.Combine(directory, "settings.ini");
                 OverlaySettings settings = new OverlaySettings();
                 Assert(settings.SidebarContextExpanded, "expanded sidebar context is not the default");
-                Assert(settings.ContextStripEnabled, "context strip must be enabled by default");
+                Assert(!settings.ContextStripEnabled, "context monitoring must default off");
                 Assert(!settings.ShowContextMenuButton, "top context shortcut must default hidden");
                 Assert(!settings.ShowAnalysisButton,
                     "top analysis shortcut must default hidden independently of context visibility");

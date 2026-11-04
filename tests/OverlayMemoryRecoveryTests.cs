@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Threading;
 using CodexUsageOverlay;
 
@@ -14,13 +15,25 @@ internal static class OverlayMemoryRecoveryTests
     {
         DateTime now = DateTime.UtcNow;
         Expect(false, 120, 30, 0, true, true, now, now);
-        Expect(false, 400, 300, 0, true, true, now, now);
+        // Managed finalizable objects also accumulate when COM cleanup blocks.
+        Expect(true, 400, 300, 0, true, true, now, now);
         Expect(false, 400, 30, 0, false, true, now, now);
         Expect(false, 400, 30, 0, true, false, now, now);
         Expect(false, 400, 30, 0, true, true, now, now.AddMinutes(5));
         Expect(true, 400, 30, 0, true, true, now, now);
         Expect(false, 400, 30, 380, true, true, now, now);
         Expect(true, 444, 30, 380, true, true, now, now);
+        Expect(true, 1200, 600, 1200, true, true, now, now);
+        MethodInfo restart = typeof(OverlayMemoryRecovery).GetMethod("ShouldRestart",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        if (restart == null) throw new Exception("No recovery for a blocked finalizer");
+        CheckRestart(restart, false, 511, true, 120, 0, true);
+        CheckRestart(restart, false, 700, true, 89, 0, true);
+        CheckRestart(restart, true, 700, true, 90, 0, true);
+        CheckRestart(restart, false, 700, false, 120, 0, true);
+        CheckRestart(restart, false, 700, true, 120, 0, false);
+        CheckRestart(restart, false, 1200, false, 0, 1, true);
+        CheckRestart(restart, true, 1200, false, 0, 2, true);
 
         List<WeakReference> providers = ReleasedProviders();
         int beforeCollections = GC.CollectionCount(GC.MaxGeneration);
@@ -37,6 +50,14 @@ internal static class OverlayMemoryRecoveryTests
         using (Process process = Process.GetCurrentProcess()) after = process.PrivateMemorySize64;
         Console.WriteLine("Released COM providers=20000; commit before=" + before + "; after=" + after +
             "; background collection milliseconds=" + wait.ElapsedMilliseconds);
+    }
+
+    private static void CheckRestart(MethodInfo method, bool expected, long privateMiB,
+        bool pending, int seconds, int failures, bool idle)
+    {
+        bool actual = (bool)method.Invoke(null, new object[] { privateMiB * MiB,
+            pending, TimeSpan.FromSeconds(seconds), failures, idle });
+        if (actual != expected) throw new Exception("Unexpected stalled-finalizer recovery policy");
     }
 
     private static void Expect(bool expected, long privateMiB, long managedMiB, long previousMiB,

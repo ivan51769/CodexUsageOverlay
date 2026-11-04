@@ -27,6 +27,7 @@ internal static class ResetRadarTests
         Run("first-token average uses official samples with incremental bounded reads", CodexTurnTimingTests.Verify);
         Run("status and context reuse bounded incremental rollout reads", CodexRolloutTailReaderTests.Verify);
         Run("session cache eviction preserves current rollout segments and incremental reads", MemoryCacheTests.Verify);
+        Run("context monitoring follows the last hour of activity including continuations", MemoryCacheTests.RecentActivity);
         Run("native-memory recovery waits for sustained pressure, idle input and cooldown", OverlayMemoryRecoveryTests.Verify);
         Run("completed reset is today", CompletedResetIsToday);
         Run("completed reset hides the status dot", CompletedResetHidesStatusDot);
@@ -134,7 +135,7 @@ internal static class ResetRadarTests
         Run("composer below position setting round-trips", OverlaySettingsTests.ComposerBelowPositionRoundTrips);
         Run("bottom capsule style setting round-trips", OverlaySettingsTests.BottomCapsuleStyleRoundTrips);
         Run("composer inside layout setting round-trips", OverlaySettingsTests.ComposerInsideLayoutRoundTrips);
-        Run("sidebar context setting defaults on and round-trips", OverlaySettingsTests.SidebarContextExpandedRoundTrips);
+        Run("context monitoring defaults off and preferences round-trip", OverlaySettingsTests.SidebarContextExpandedRoundTrips);
         Run("display-position font sizes round-trip independently", OverlaySettingsTests.DisplayPositionFontSizesRoundTripIndependently);
         Run("MSIX package download defaults to the desktop", MsixUpdaterTests.UsesDesktopForDownloadedPackages);
         Run("MSIX updater targets Codex official package family", MsixUpdaterTests.TargetsTheOfficialCodexPackageFamily);

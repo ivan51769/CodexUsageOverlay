@@ -11,6 +11,40 @@ namespace CodexUsageOverlay
     {
         private const BindingFlags Members = BindingFlags.Instance | BindingFlags.NonPublic;
 
+        internal static void RecentActivity()
+        {
+            string home = Path.Combine(Path.GetTempPath(), "overlay-recent-" + Guid.NewGuid().ToString("N"));
+            string sessions = Path.Combine(home, "sessions");
+            Directory.CreateDirectory(sessions);
+            try
+            {
+                DateTime now = DateTime.UtcNow;
+                string old = Path.Combine(sessions, "rollout-old.jsonl");
+                string recent = Path.Combine(sessions, "rollout-recent.jsonl");
+                File.WriteAllText(old, ""); File.WriteAllText(recent, "");
+                File.SetLastWriteTimeUtc(old, now.AddHours(-2));
+                File.SetLastWriteTimeUtc(recent, now.AddMinutes(-59));
+                var stale = new CodexThreadDescriptor { Id = "old", Path = old };
+                var resumed = new CodexThreadDescriptor { Id = "resumed", Path = old };
+                resumed.RolloutPaths.Add(recent);
+                using (var monitor = new CodexThreadContextMonitor(home))
+                {
+                    MethodInfo filter = typeof(CodexThreadContextMonitor).GetMethod("RecentThreads", Members);
+                    Assert(filter != null, "old conversations are never excluded from context monitoring");
+                    var all = new List<CodexThreadDescriptor> { stale, resumed };
+                    var active = (IList<CodexThreadDescriptor>)filter.Invoke(monitor, new object[] { all, now });
+                    Assert(active.Count == 1 && active[0] == resumed, "a recent continuation must activate its conversation only");
+                    active = (IList<CodexThreadDescriptor>)filter.Invoke(monitor, new object[] { all, now.AddMinutes(2) });
+                    Assert(active.Count == 0, "a conversation must expire after one hour without writes");
+                    File.SetLastWriteTimeUtc(recent, now);
+                    active = (IList<CodexThreadDescriptor>)filter.Invoke(monitor, new object[] { all, now });
+                    Assert(active.Count == 1, "new writes must reactivate a conversation");
+                    Assert(File.Exists(old) && File.Exists(recent), "filtering must preserve logs");
+                }
+            }
+            finally { Directory.Delete(home, true); }
+        }
+
         internal static void Verify()
         {
             Type type = typeof(CodexThreadContextMonitor);

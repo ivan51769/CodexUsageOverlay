@@ -19,6 +19,7 @@ namespace CodexUsageOverlay
         [STAThread]
         private static int Main(string[] args)
         {
+            if (!OverlayMemoryRestart.WaitForPreviousInstance(args)) return 1;
             bool snapshot = Array.IndexOf(args, "--snapshot") >= 0;
             bool radarSnapshot = Array.IndexOf(args, "--reset-radar-snapshot") >= 0;
             bool settingsOnly = Array.IndexOf(args, "--settings") >= 0;
@@ -358,6 +359,8 @@ namespace CodexUsageOverlay
             }
         }
 
+        internal void StopForMemoryRecovery() { appServer.StopForMemoryRecovery(); }
+
         public void Dispose()
         {
             appServer.Dispose();
@@ -370,6 +373,7 @@ namespace CodexUsageOverlay
         private readonly ResetRadarService resetRadarService;
         private readonly CodexConversationSurfaceMonitor conversationSurfaceMonitor;
         private readonly OverlayMemoryRecovery memoryRecovery = new OverlayMemoryRecovery();
+        private int memoryRestartPending;
         private readonly System.Windows.Forms.Timer timer;
         private OverlaySettings settings;
         private IntPtr codexWindow = IntPtr.Zero;
@@ -417,7 +421,7 @@ namespace CodexUsageOverlay
         private readonly Image brandLogo;
         private readonly Image weChatQrCode;
         private readonly CodexTaskStatusMonitor taskStatusMonitor;
-        private readonly CodexThreadContextMonitor threadContextMonitor;
+        private CodexThreadContextMonitor threadContextMonitor;
         private readonly CodexSidebarContextForm sidebarContextForm;
         private CodexThreadContextSnapshot currentThreadContext = CodexThreadContextSnapshot.Empty;
         private readonly NotifyIcon resetNotifyIcon;
@@ -512,6 +516,7 @@ namespace CodexUsageOverlay
         {
             this.service = service;
             this.settings = settings;
+            memoryRecovery.RestartRequired += OnMemoryRestartRequired;
             codexWindowLocationChanged = OnCodexWindowLocationChanged;
             pendingAutoGuide = !settings.OnboardingCompleted;
             settingsRevision = OverlaySettingsStore.GetRevision();
@@ -519,9 +524,8 @@ namespace CodexUsageOverlay
             brandLogo = LoadBrandLogo();
             weChatQrCode = OverlayInteraction.LoadWeChatQrCode();
             taskStatusMonitor = new CodexTaskStatusMonitor();
-            threadContextMonitor = new CodexThreadContextMonitor();
             sidebarContextForm = new CodexSidebarContextForm();
-            threadContextMonitor.SidebarChanged += OnSidebarPositionsChanged;
+            UpdateContextMonitoring();
             conversationSurfaceMonitor = new CodexConversationSurfaceMonitor();
             resetRadarService = new ResetRadarService();
             resetRadar = resetRadarService.Snapshot();
@@ -623,6 +627,36 @@ namespace CodexUsageOverlay
             }));
         }
 
+        private void OnMemoryRestartRequired()
+        {
+            if (IsDisposed || !IsHandleCreated || Interlocked.Exchange(ref memoryRestartPending, 1) != 0) return;
+            try
+            {
+                BeginInvoke((Action)delegate
+                {
+                    try
+                    {
+                        if (IsDisposed || settingsExpanded || analysisExpanded || releaseDownloadRunning ||
+                            updateMenu.Visible || trayMenu.Visible || GuideSessionActive ||
+                            (msixUpdatePanel != null && !msixUpdatePanel.IsDisposed && msixUpdatePanel.IsBusy)) return;
+                        // The independent updater/settings/modal windows may own
+                        // unsaved input or an install even when the quick panel is hidden.
+                        foreach (Form form in Application.OpenForms)
+                            if (form != this && form != sidebarContextForm && form != contextNudgeBanner &&
+                                form != resetRadarBanner && form != msixUpdatePanel && form.Visible) return;
+                        OverlayMemoryRestart.TryRelaunch(delegate
+                        {
+                            timer.Stop();
+                            service.StopForMemoryRecovery();
+                            if (threadContextMonitor != null) threadContextMonitor.StopForMemoryRecovery();
+                        });
+                    }
+                    finally { Interlocked.Exchange(ref memoryRestartPending, 0); }
+                });
+            }
+            catch (InvalidOperationException) { Interlocked.Exchange(ref memoryRestartPending, 0); }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -634,8 +668,11 @@ namespace CodexUsageOverlay
                 StopReleaseProgressAnimation();
                 releaseProgressAnimationTimer.Dispose();
                 taskStatusMonitor.Dispose();
-                threadContextMonitor.SidebarChanged -= OnSidebarPositionsChanged;
-                threadContextMonitor.Dispose();
+                if (threadContextMonitor != null)
+                {
+                    threadContextMonitor.SidebarChanged -= OnSidebarPositionsChanged;
+                    threadContextMonitor.Dispose();
+                }
                 sidebarContextForm.Dispose();
                 conversationSurfaceMonitor.Dispose();
                 resetRadarService.Dispose();
@@ -709,7 +746,7 @@ namespace CodexUsageOverlay
                 BeginInvoke((Action)delegate
                 {
                     Interlocked.Exchange(ref sidebarUpdatePending, 0);
-                    if (IsDisposed || !Visible) return;
+                    if (IsDisposed || !Visible || !settings.ContextStripEnabled || threadContextMonitor == null) return;
                     NativeMethods.RECT rect;
                     if (!NativeMethods.GetWindowRect(codexWindow, out rect)) return;
                     NativeMethods.RECT visibleRect;
@@ -728,6 +765,7 @@ namespace CodexUsageOverlay
         private void OnTick(object sender, EventArgs e)
         {
             ReloadSettingsIfChanged();
+            UpdateContextMonitoring();
             // Expiry reminders also need fresh credit status while Codex is minimized.
             service.RequestRefresh(settings.RefreshSeconds, false);
             UsageData usage = service.Snapshot();
@@ -813,8 +851,10 @@ namespace CodexUsageOverlay
                 ? UsageDisplayText.BuildComposerInsideCapsuleSections(usage)
                 : UsageDisplayText.BuildCapsuleSections(usage);
             Rectangle windowBounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-            threadContextMonitor.Request(codexWindow, windowBounds, dpiScale);
-            currentThreadContext = threadContextMonitor.Snapshot(codexWindow, windowBounds);
+            if (threadContextMonitor != null)
+                threadContextMonitor.Request(codexWindow, windowBounds, dpiScale);
+            currentThreadContext = threadContextMonitor == null ? CodexThreadContextSnapshot.Empty :
+                threadContextMonitor.Snapshot(codexWindow, windowBounds);
             CodexContextSignal currentContext = currentThreadContext.ActiveSignal;
             bool contextRecent = currentContext.IsRecent(DateTime.UtcNow);
             Rectangle composerBounds = Rectangle.Empty;
@@ -822,7 +862,8 @@ namespace CodexUsageOverlay
             Rectangle composerSafeFooter = Rectangle.Empty;
             bool composerPosition = OverlayDisplayPositions.IsComposerPosition(
                 displaySettings.DisplayPosition);
-            bool composerVisible = conversationSurfaceMonitor.TryGetConversationBounds(
+            bool composerVisible = (settings.ContextStripEnabled || composerPosition) &&
+                conversationSurfaceMonitor.TryGetConversationBounds(
                 codexWindow, windowBounds, out composerBounds, out composerSurfaceBounds, out composerSafeFooter);
             if (composerPosition && !composerVisible)
             {
@@ -4702,7 +4743,7 @@ namespace CodexUsageOverlay
             contextToggleHovered = contextHovered;
             sidebarExpandHovered = enhancedHovered;
             contextToggleToolTip.SetToolTip(this, contextHovered
-                ? (settings.ContextStripEnabled ? "隐藏底部上下文状态条" : "显示底部上下文状态条")
+                ? (settings.ContextStripEnabled ? "关闭上下文信息与扫描" : "开启上下文信息与扫描")
                 : enhancedHovered ? SidebarExpandHint : updateHovered ? ReleaseUpdateHint : null);
             updateIndicatorHovered = updateHovered;
             newsSiteHovered = newsHovered;
@@ -5130,6 +5171,26 @@ namespace CodexUsageOverlay
             RenderActionFeedback();
         }
 
+        private void UpdateContextMonitoring()
+        {
+            if (settings.ContextStripEnabled)
+            {
+                if (threadContextMonitor != null) return;
+                threadContextMonitor = new CodexThreadContextMonitor();
+                threadContextMonitor.SidebarChanged += OnSidebarPositionsChanged;
+            }
+            else if (threadContextMonitor != null)
+            {
+                CodexThreadContextMonitor stopped = threadContextMonitor;
+                threadContextMonitor = null;
+                stopped.SidebarChanged -= OnSidebarPositionsChanged;
+                sidebarContextForm.HideBadges();
+                // RPC disposal can wait for an outstanding request; keep it off
+                // the UI thread. The retired monitor cannot publish to this form.
+                ThreadPool.QueueUserWorkItem(delegate { stopped.Dispose(); });
+            }
+        }
+
         private void SetContextStripEnabled(bool enabled)
         {
             settings.ContextStripEnabled = enabled;
@@ -5140,7 +5201,7 @@ namespace CodexUsageOverlay
                 resetNotifyIcon.ShowBalloonTip(4000, "上下文状态条",
                     "显示状态已切换，但未能保存。下次启动可能恢复原设置。", ToolTipIcon.Warning);
             contextToggleToolTip.SetToolTip(this,
-                enabled ? "隐藏底部上下文状态条" : "显示底部上下文状态条");
+                enabled ? "关闭上下文信息与扫描" : "开启上下文信息与扫描");
             if (!enabled) contextNudgeBanner.HideBanner();
             OnTick(this, EventArgs.Empty);
             RenderActionFeedback();

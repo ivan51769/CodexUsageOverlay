@@ -83,3 +83,12 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw "Tests failed with exit code $LASTEXITCODE"
 }
+
+# The blocked-finalizer fixture must run in its own process.
+& $compiler /nologo /target:exe /optimize+ /platform:anycpu `
+    "/out:$outputDir\MemoryRecoveryProcessTests.exe" `
+    (Join-Path $projectRoot 'OverlayMemoryRecovery.cs') `
+    (Join-Path $projectRoot 'tests\MemoryRecoveryProcessTests.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Memory recovery test build failed' }
+& (Join-Path $outputDir 'MemoryRecoveryProcessTests.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Memory recovery process tests failed' }

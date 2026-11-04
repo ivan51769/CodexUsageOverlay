@@ -39,6 +39,7 @@ namespace CodexUsageOverlay
         private PackageInfo latest;
         private string packagePath;
         private bool busy;
+        internal bool IsBusy { get { return busy; } }
         private Color surfaceTop = Color.FromArgb(252, 253, 255);
         private Color surfaceBottom = Color.FromArgb(236, 242, 250);
         private Color accent = Color.FromArgb(96, 104, 211);

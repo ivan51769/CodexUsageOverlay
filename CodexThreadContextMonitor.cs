@@ -134,11 +134,11 @@ namespace CodexUsageOverlay
                     IList<CodexThreadDescriptor> refreshed = appServer.ReadThreadList();
                     if (refreshed != null)
                     {
-                        known = refreshed;
+                        known = RecentThreads(refreshed, DateTime.UtcNow);
                         PruneSignalCaches(known);
                         lock (gate)
                         {
-                            threads = refreshed;
+                            threads = known;
                             lastThreadSuccessUtc = DateTime.UtcNow;
                             nextThreadRefreshUtc = DateTime.UtcNow.AddMinutes(1);
                         }
@@ -581,7 +581,12 @@ namespace CodexUsageOverlay
         {
             CodexThreadContextSnapshot result = new CodexThreadContextSnapshot();
             probedTitleGeometry = new Dictionary<string, CodexSidebarContextRow>(StringComparer.Ordinal);
-            if (known.Count == 0) { probeDiagnostic = "known=0"; return result; }
+            if (known.Count == 0)
+            {
+                TrackSidebarRoot(null, IntPtr.Zero);
+                probeDiagnostic = "known=0";
+                return result;
+            }
             AutomationElement root = AutomationElement.FromHandle(window);
             if (root == null) return result;
             AutomationElementCollection elements = FindCachedElements(root, new OrCondition(
@@ -713,6 +718,28 @@ namespace CodexUsageOverlay
 
         // Only the data worker touches these caches. The current indexed list is
         // bounded by thread/list and contains every rollout segment of its threads.
+        internal IList<CodexThreadDescriptor> RecentThreads(IList<CodexThreadDescriptor> indexed, DateTime now)
+        {
+            var recent = new List<CodexThreadDescriptor>();
+            foreach (CodexThreadDescriptor thread in indexed)
+            {
+                bool active = RecentlyWritten(thread.Path, now);
+                foreach (string path in thread.RolloutPaths)
+                    if (!active) active = RecentlyWritten(path, now);
+                if (active) recent.Add(thread);
+            }
+            return recent;
+        }
+
+        private bool RecentlyWritten(string path, DateTime now)
+        {
+            string fullPath = ResolveRolloutPath(path, sessionsRoot);
+            if (fullPath == null) return false;
+            try { return File.Exists(fullPath) && File.GetLastWriteTimeUtc(fullPath) >= now.AddHours(-1); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
         internal void PruneSignalCaches(IList<CodexThreadDescriptor> known)
         {
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -781,6 +808,8 @@ namespace CodexUsageOverlay
             }
             catch { return CodexContextSignal.Empty; }
         }
+
+        internal void StopForMemoryRecovery() { appServer.StopForMemoryRecovery(); }
 
         public void Dispose()
         {

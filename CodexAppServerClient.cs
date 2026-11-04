@@ -729,5 +729,14 @@ namespace CodexUsageOverlay
             lock (gate)
                 ResetProcess();
         }
+
+        internal void StopForMemoryRecovery()
+        {
+            // Called only immediately before this helper exits. Do not wait on
+            // the RPC lock or finalizers; this is our own retained process handle.
+            Process current = process;
+            try { if (current != null && !current.HasExited) current.Kill(); }
+            catch { }
+        }
     }
 }

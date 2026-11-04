@@ -184,7 +184,7 @@ namespace CodexUsageOverlay
         {
             SidebarContextStage = (SidebarContextStage + 1) % 3;
         }
-        public bool ContextStripEnabled = true;
+        public bool ContextStripEnabled = false;
         public bool ShowAnalysisButton = false;
         public bool ShowContextMenuButton = false;
         public bool ContextStripBothInside = false;
