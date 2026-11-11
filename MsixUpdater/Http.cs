@@ -6,6 +6,36 @@ using System.Threading;
 
 namespace Blues19.CodexInstaller
 {
+    internal static class ProductProxyPolicy
+    {
+        private static string PolicyPath { get { return Path.Combine(Paths.BaseDir, "updater-proxy-policy.ini"); } }
+        internal static bool Enabled
+        {
+            get { try { return File.Exists(PolicyPath) && File.ReadAllText(PolicyPath).Trim() == "true"; } catch { return false; } }
+            set { File.WriteAllText(PolicyPath, value ? "true" : "false"); }
+        }
+
+        private sealed class SplitProxy : IWebProxy
+        {
+            private readonly IWebProxy upstream;
+            internal SplitProxy(IWebProxy proxy) { upstream = proxy; }
+            public ICredentials Credentials { get { return upstream == null ? null : upstream.Credentials; } set { if (upstream != null) upstream.Credentials = value; } }
+            private static bool IsClaude(Uri uri)
+            {
+                return uri != null && (String.Equals(uri.Host, "claude.ai", StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(uri.Host, "downloads.claude.ai", StringComparison.OrdinalIgnoreCase));
+            }
+            private void RequireProxy(Uri uri)
+            {
+                if (upstream == null || upstream.IsBypassed(uri) || upstream.GetProxy(uri) == null || upstream.GetProxy(uri) == uri)
+                    throw new InvalidOperationException("Claude 官网代理未配置或被绕过，请在网络设置中选择可用的系统代理或手动代理。");
+            }
+            public bool IsBypassed(Uri uri) { if (!IsClaude(uri)) return true; RequireProxy(uri); return false; }
+            public Uri GetProxy(Uri uri) { if (!IsClaude(uri)) return uri; RequireProxy(uri); return upstream.GetProxy(uri); }
+        }
+        internal static IWebProxy CreateSplitProxy(IWebProxy upstream) { return new SplitProxy(upstream); }
+    }
+
     /// <summary>
     /// 统一的 HTTP 出口：集中处理 TLS、代理、超时、UA 与非 2xx 响应，
     /// 让上层拿到 HttpWebResponse 后自己判断状态码，而不是被 WebException 打断。
@@ -75,6 +105,15 @@ namespace Blues19.CodexInstaller
             req.MaximumAutomaticRedirections = 10;
             req.Timeout = 30000;
             req.ReadWriteTimeout = 60000;
+            if (ProductProxyPolicy.Enabled)
+            {
+                Settings settings = Settings.Current;
+                IWebProxy configured = settings.BuildProxy();
+                if (configured == null && settings.Mode == ProxyMode.System) configured = WebRequest.DefaultWebProxy;
+                if (configured != null) { try { configured.Credentials = CredentialCache.DefaultCredentials; } catch { } }
+                req.Proxy = ProductProxyPolicy.CreateSplitProxy(configured);
+                return;
+            }
             try
             {
                 // 配置里指定了代理就用指定的，否则走系统代理并带上默认凭据（兼容公司内网）

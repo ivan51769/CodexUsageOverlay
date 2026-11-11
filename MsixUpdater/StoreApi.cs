@@ -31,6 +31,12 @@ namespace Blues19.CodexInstaller
                 BitwardenProduct.PublisherId, BitwardenProduct.FallbackWuCategoryId, "Bitwarden", log, cancel);
         }
 
+        public static PackageInfo FindLatestClaudePackage(Logger log, CancellationToken cancel)
+        {
+            return FindLatestPackage(ClaudeProduct.StoreProductId, ClaudeProduct.PackageName,
+                ClaudeProduct.PublisherId, ClaudeProduct.FallbackWuCategoryId, "Claude", log, cancel);
+        }
+
         private static PackageInfo FindLatestPackage(string productId, string packageName, string publisherId,
             string fallbackCategoryId, string displayName, Logger log, CancellationToken cancel)
         {

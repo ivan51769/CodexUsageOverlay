@@ -51,6 +51,20 @@ namespace Blues19.CodexInstaller
             return best;
         }
 
+        // A servicing package can be staged without being registered for this user.
+        internal static Version FindServicingVersion(string packageFamilyName)
+        {
+            Version best = null;
+            foreach (Windows.ApplicationModel.Package p in new PackageManager().FindPackages(packageFamilyName))
+            {
+                if (!p.Status.Servicing) continue;
+                Windows.ApplicationModel.PackageVersion v = p.Id.Version;
+                Version version = new Version(v.Major, v.Minor, v.Build, v.Revision);
+                if (best == null || version > best) best = version;
+            }
+            return best;
+        }
+
         /// <summary>
         /// 常规安装。forceShutdown=true 会强制关闭正在运行的 Codex 再替换文件。
         /// 注意签名里刻意不出现任何 WinRT 类型，避免调用方的方法体在加载时就依赖 WinMetadata。

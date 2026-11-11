@@ -29,9 +29,31 @@ namespace CodexUsageOverlay
         private readonly TextBox logBox;
         private readonly TableLayoutPanel rootLayout;
         private readonly TableLayoutPanel actionLayout;
-        private readonly Button[] actionButtons;
+        private Button[] actionButtons;
+        private Button[] codexButtons, claudeButtons, claudeStoreButtons, laidOutButtons;
+        private readonly TabControl productTabs;
+        private readonly BatchProductList productList;
+        private readonly ImageList productIcons;
+        private readonly string[][] tabStatus = { new[] { "准备就绪", "本机：待检查", "最新：待检查", "点击“检查版本”后获取官方最新包。" }, new[] { "准备就绪", "Claude 官网版", "Anthropic 官方", "下载完整安装包，验证签名并更新官网版。" }, new[] { "准备就绪", "Claude 商店版", "微软商店", "商店版与官网版属于不同安装系列；检测到官网版时不会安装。" } };
+        private int displayedTab;
+        private int workTab;
+        private readonly int[] tabProgress = new int[3];
+        private readonly bool[] tabIndeterminate = new bool[3];
+        private readonly Button claudeButton;
+        private readonly Button claudeStoreButton;
+        private readonly Button claudeStoreInstallButton;
+        private readonly CheckBox cleanupCheckbox;
+        private readonly CheckBox proxyCheckbox;
+        private readonly PackageCleanup packageCleanup = new PackageCleanup();
+        private bool cleanupRequested;
+        private readonly Button claudeCheckButton, claudeDownloadButton, claudeInstallButton;
+        private readonly Button storeCheckButton, storeDownloadButton, storeInstallButton;
+        private string claudePackagePath, storePackagePath;
+        private PackageInfo storePackage;
         private readonly Func<CancellationToken, string> downloadBitwarden;
         private readonly Func<string, CancellationToken, bool> installBitwarden;
+        private readonly Func<CancellationToken, string> downloadClaude;
+        private readonly Func<string, CancellationToken, bool> installClaude;
         private bool reflowingActions;
         private readonly ToolTip detailToolTip;
         private CancellationTokenSource cancel;
@@ -57,10 +79,16 @@ namespace CodexUsageOverlay
         internal CodexMsixUpdatePanelForm() : this(null, null) { }
 
         internal CodexMsixUpdatePanelForm(Func<CancellationToken, string> downloadBitwarden,
-            Func<string, CancellationToken, bool> installBitwarden)
+            Func<string, CancellationToken, bool> installBitwarden) : this(downloadBitwarden, installBitwarden, null, null) { }
+
+        internal CodexMsixUpdatePanelForm(Func<CancellationToken, string> downloadBitwarden,
+            Func<string, CancellationToken, bool> installBitwarden, Func<CancellationToken, string> downloadClaude,
+            Func<string, CancellationToken, bool> installClaude)
         {
             this.downloadBitwarden = downloadBitwarden ?? new Func<CancellationToken, string>(DownloadBitwardenPackage);
             this.installBitwarden = installBitwarden ?? new Func<string, CancellationToken, bool>(InstallBitwardenPackage);
+            this.downloadClaude = downloadClaude ?? DownloadOfficialClaude;
+            this.installClaude = installClaude ?? InstallClaudePackage;
             log = new Logger(true);
             log.Appended += OnLogAppended;
             // Let WinForms apply the Per-Monitor-V2 DPI factor once. Applying a
@@ -82,14 +110,16 @@ namespace CodexUsageOverlay
             rootLayout = root;
             root.Dock = DockStyle.Fill;
             root.ColumnCount = 1;
-            root.RowCount = 6;
+            root.RowCount = 8;
             root.Margin = Padding.Empty;
             root.Padding = Padding.Empty;
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34f));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64f));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 6f));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             Controls.Add(root);
 
@@ -106,8 +136,8 @@ namespace CodexUsageOverlay
             heading.WrapContents = false;
             heading.Dock = DockStyle.Fill;
             heading.Margin = Padding.Empty;
-            Label title = CreateLabel("Codex 桌面版更新", 11f, FontStyle.Bold, true);
-            Label subtitle = CreateLabel("微软官方 MSIX · 安装包默认保存到桌面", 8.5f, FontStyle.Regular, true);
+            Label title = CreateLabel("桌面应用更新器", 11f, FontStyle.Bold, true);
+            Label subtitle = CreateLabel("官方 MSIX · 安装包默认保存到桌面", 8.5f, FontStyle.Regular, true);
             subtitle.Name = "UpdaterSubtitle";
             title.Margin = new Padding(0, 0, 0, 2);
             subtitle.Margin = Padding.Empty;
@@ -124,6 +154,27 @@ namespace CodexUsageOverlay
             header.Controls.Add(closeButton, 1, 0);
             root.Controls.Add(header, 0, 0);
 
+            productTabs = new TabControl { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            productIcons = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(16, 16) };
+            using (Stream codexIcon = typeof(CodexMsixUpdatePanelForm).Assembly.GetManifestResourceStream("CodexUsageOverlay.CodexTab.png"))
+            using (Stream claudeIcon = typeof(CodexMsixUpdatePanelForm).Assembly.GetManifestResourceStream("CodexUsageOverlay.ClaudeTab.png"))
+            using (Image codexImage = Image.FromStream(codexIcon))
+            using (Image claudeImage = Image.FromStream(claudeIcon))
+            {
+                productIcons.Images.Add((Image)codexImage.Clone());
+                productIcons.Images.Add((Image)claudeImage.Clone());
+            }
+            productTabs.ImageList = productIcons;
+            productTabs.TabPages.Add("Codex");
+            productTabs.TabPages.Add("Claude 官网版");
+            productTabs.TabPages.Add("Claude 商店版");
+            productTabs.TabPages[0].ImageIndex = 0;
+            productTabs.TabPages[1].ImageIndex = 1;
+            productTabs.TabPages[2].ImageIndex = 1;
+            productTabs.SelectedIndexChanged += delegate { SwitchProductTab(); };
+            productList = new BatchProductList();
+            root.Controls.Add(productList, 0, 1);
+
             TableLayoutPanel status = new TableLayoutPanel();
             status.AutoSize = true;
             status.Dock = DockStyle.Fill;
@@ -133,29 +184,29 @@ namespace CodexUsageOverlay
             status.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
             status.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
             stateLabel = CreateLabel("准备就绪", 9.5f, FontStyle.Bold, true);
-            installedLabel = CreateLabel("本机：待检查", 9f, FontStyle.Regular, false);
-            latestLabel = CreateLabel("最新：待检查", 9f, FontStyle.Regular, false);
+            installedLabel = CreateLabel("勾选需要下载的产品", 9f, FontStyle.Regular, false);
+            latestLabel = CreateLabel("仅检查已勾选产品", 9f, FontStyle.Regular, false);
             stateLabel.Margin = new Padding(0, 0, 12, 0);
             installedLabel.Margin = new Padding(0, 0, 10, 0);
             latestLabel.Margin = Padding.Empty;
             status.Controls.Add(stateLabel, 0, 0);
             status.Controls.Add(installedLabel, 1, 0);
             status.Controls.Add(latestLabel, 2, 0);
-            root.Controls.Add(status, 0, 1);
+            root.Controls.Add(status, 0, 2);
 
-            detailLabel = CreateLabel("点击“检查版本”后获取官方最新包。", 9f, FontStyle.Regular, false);
+            detailLabel = CreateLabel("选择产品后，可同时下载多个安装包。", 9f, FontStyle.Regular, false);
             detailLabel.Dock = DockStyle.Fill;
             detailLabel.Margin = new Padding(0, 6, 0, 0);
             detailToolTip = new ToolTip();
             detailToolTip.SetToolTip(detailLabel, detailLabel.Text);
-            root.Controls.Add(detailLabel, 0, 2);
+            root.Controls.Add(detailLabel, 0, 3);
 
             progress = new ProgressBar();
             progress.Dock = DockStyle.Fill;
             progress.Margin = new Padding(0, 6, 0, 0);
             progress.Style = ProgressBarStyle.Continuous;
             progress.AccessibleName = "下载进度";
-            root.Controls.Add(progress, 0, 3);
+            root.Controls.Add(progress, 0, 4);
 
             // Keep explicit cells so enlarged fonts cannot wrap just one label.
             // Narrow panels use two complete rows instead of clipping Bitwarden.
@@ -176,22 +227,70 @@ namespace CodexUsageOverlay
             bitwardenButton = CreateButton("安装 Bitwarden", false);
             bitwardenButton.AccessibleDescription = "从微软商店下载并校验后自动安装 Bitwarden";
             detailToolTip.SetToolTip(bitwardenButton, bitwardenButton.AccessibleDescription);
+            claudeButton = CreateButton("更新官网版", false);
+            claudeCheckButton = CreateButton("检查版本", false);
+            claudeDownloadButton = CreateButton("仅下载", false);
+            claudeInstallButton = CreateButton("安装已下载包", false);
+            claudeCheckButton.Click += delegate { StartWork(CheckOfficialClaude); };
+            claudeDownloadButton.Click += delegate { StartWork(DownloadOfficialOnly); };
+            claudeInstallButton.Click += delegate { StartWork(InstallOfficialOnly); };
+            claudeButton.AccessibleDescription = "下载 Anthropic 官方完整 MSIX 并验证签名后更新官网版";
+            detailToolTip.SetToolTip(claudeButton, claudeButton.AccessibleDescription);
+            claudeStoreButton = CreateButton("打开微软商店", false);
+            claudeStoreInstallButton = CreateButton("更新商店版", false);
+            storeCheckButton = CreateButton("检查版本", false);
+            storeDownloadButton = CreateButton("仅下载", false);
+            storeInstallButton = CreateButton("安装已下载包", false);
+            storeCheckButton.Click += delegate { StartWork(CheckClaudeStore); };
+            storeDownloadButton.Click += delegate { StartWork(DownloadClaudeStoreOnly); };
+            storeInstallButton.Click += delegate { StartWork(InstallClaudeStoreOnly); };
+            claudeStoreInstallButton.Click += delegate { StartWork(DownloadAndInstallClaudeStore); };
+            claudeStoreButton.Click += delegate
+            {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    "ms-windows-store://pdp/?ProductId=9P6K58THS811") { UseShellExecute = true }); }
+                catch (Exception ex) { SetStatus("商店无法打开", ex.Message, 0, false); }
+            };
             installButton = CreateButton("安装桌面包", false);
             moreButton = CreateButton("更多选项", false);
-            checkButton.Click += delegate { StartWork(CheckForUpdate); };
-            updateButton.Click += delegate { StartWork(UpdateCodex); };
-            downloadButton.Click += delegate { StartWork(DownloadPackage); };
+            checkButton.Click += delegate { StartBatch("check"); };
+            updateButton.Click += delegate { StartBatch("update"); };
+            downloadButton.Click += delegate { StartBatch("download"); };
             bitwardenButton.Click += delegate { StartWork(DownloadAndInstallBitwarden); };
-            installButton.Click += delegate { StartWork(InstallPackage); };
-            moreButton.Click += delegate { EmbeddedUpdaterHost.Show(this); };
+            claudeButton.Click += delegate { StartWork(DownloadAndInstallClaude); };
+            installButton.Click += delegate { StartSelectedInstall(); };
+            moreButton.Click += delegate {
+                EmbeddedUpdaterHost.Show(this);
+                if (!IsDisposed) { cleanupCheckbox.Checked = PackageCleanup.Enabled; proxyCheckbox.Checked = ProductProxyPolicy.Enabled; productList.ReloadSelection(); }
+            };
             actions.Controls.Add(checkButton, 0, 0);
             actions.Controls.Add(updateButton, 1, 0);
             actions.Controls.Add(downloadButton, 2, 0);
             actions.Controls.Add(bitwardenButton, 3, 0);
             actions.Controls.Add(installButton, 4, 0);
             actions.Controls.Add(moreButton, 5, 0);
-            actionButtons = new[] { checkButton, updateButton, downloadButton, bitwardenButton, installButton, moreButton };
-            root.Controls.Add(actions, 0, 4);
+            installButton.Text = "安装本地包";
+            codexButtons = new[] { checkButton, updateButton, downloadButton, installButton, moreButton };
+            claudeButtons = new[] { claudeCheckButton, claudeButton, claudeDownloadButton, claudeInstallButton };
+            claudeStoreButtons = new[] { storeCheckButton, claudeStoreInstallButton, storeDownloadButton, storeInstallButton, claudeStoreButton };
+            actionButtons = codexButtons;
+            root.Controls.Add(actions, 0, 5);
+
+            cleanupCheckbox = new CheckBox { Text = "更新成功后删除本次下载的安装包", AutoSize = true,
+                Margin = new Padding(0, 4, 0, 0), Checked = PackageCleanup.Enabled };
+            cleanupCheckbox.CheckedChanged += delegate {
+                try { PackageCleanup.Enabled = cleanupCheckbox.Checked; }
+                catch (Exception ex) { log.Warn("无法保存安装包清理选项：" + ex.Message); }
+            };
+            proxyCheckbox = new CheckBox { Text = "Claude 官网走代理，其他直连", AutoSize = true,
+                Margin = new Padding(16, 4, 0, 0), Checked = ProductProxyPolicy.Enabled };
+            proxyCheckbox.CheckedChanged += delegate {
+                try { ProductProxyPolicy.Enabled = proxyCheckbox.Checked; }
+                catch (Exception ex) { log.Warn("无法保存代理分流选项：" + ex.Message); }
+            };
+            var options = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = Padding.Empty };
+            options.Controls.Add(cleanupCheckbox); options.Controls.Add(proxyCheckbox);
+            root.Controls.Add(options, 0, 6);
 
             logBox = new TextBox();
             logBox.Multiline = true;
@@ -203,7 +302,7 @@ namespace CodexUsageOverlay
             logBox.Margin = new Padding(0, 12, 0, 0);
             logBox.Font = UiRendering.CreateTextFont(UiRendering.PreferredFontName, 8.5f, FontStyle.Regular);
             logBox.AccessibleName = "更新日志";
-            root.Controls.Add(logBox, 0, 5);
+            root.Controls.Add(logBox, 0, 7);
             ReflowTextRows();
             log.Info("下载工具已展开。安装包默认保存到桌面。");
         }
@@ -244,6 +343,11 @@ namespace CodexUsageOverlay
             ApplyButtonTheme(updateButton, true);
             ApplyButtonTheme(downloadButton, false);
             ApplyButtonTheme(bitwardenButton, false);
+            ApplyButtonTheme(claudeButton, false);
+            ApplyButtonTheme(claudeStoreButton, false);
+            ApplyButtonTheme(claudeStoreInstallButton, false);
+            ApplyButtonTheme(claudeCheckButton, false); ApplyButtonTheme(claudeDownloadButton, false); ApplyButtonTheme(claudeInstallButton, false);
+            ApplyButtonTheme(storeCheckButton, false); ApplyButtonTheme(storeDownloadButton, false); ApplyButtonTheme(storeInstallButton, false);
             ApplyButtonTheme(installButton, false);
             ApplyButtonTheme(moreButton, false);
             ApplyCloseButtonTheme();
@@ -313,11 +417,12 @@ namespace CodexUsageOverlay
 
         private static void ScalePreviewFonts(Control control, float scale)
         {
+            // Scale children before parents so inherited fonts are not multiplied twice.
+            foreach (Control child in control.Controls)
+                ScalePreviewFonts(child, scale);
             Font original = control.Font;
             control.Font = UiRendering.CreateTextFont(original.FontFamily.Name, original.SizeInPoints * scale,
                 original.Style);
-            foreach (Control child in control.Controls)
-                ScalePreviewFonts(child, scale);
         }
 
         internal void ShowFailurePreview()
@@ -332,16 +437,14 @@ namespace CodexUsageOverlay
 
         internal void AssertPreviewLayout()
         {
-            Button[] actions = { checkButton, updateButton, downloadButton,
-                bitwardenButton, installButton, moreButton };
-            foreach (Button button in actions)
+            foreach (Button button in actionButtons)
             {
                 Size textSize = TextRenderer.MeasureText(button.Text, button.Font);
                 if (button.Height < button.Font.Height + button.Padding.Vertical + 4 ||
                     button.Width < textSize.Width + button.Padding.Horizontal)
                     throw new InvalidOperationException("DPI 布局裁切了按钮：" + button.Text);
             }
-            if (logBox.Top < checkButton.Parent.Bottom)
+            if (logBox.Top < actionLayout.Bottom)
                 throw new InvalidOperationException("DPI 布局让日志区覆盖按钮。");
         }
 
@@ -353,13 +456,15 @@ namespace CodexUsageOverlay
             {
                 // TableLayoutPanel's absolute rows are pixels, not font-relative.
                 // Recompute them after WinForms applies the monitor's DPI/font scale.
-                rootLayout.RowStyles[2].Height = Math.Max(48, detailLabel.Font.Height * 3 + 10);
+                rootLayout.RowStyles[1].Height = Math.Max(108, productList.Font.Height * 4 + 24);
+                rootLayout.RowStyles[3].Height = Math.Max(48, detailLabel.Font.Height * 3 + 10);
                 int minimumCell = 0;
                 foreach (Button button in actionButtons)
                     minimumCell = Math.Max(minimumCell, TextRenderer.MeasureText(button.Text, button.Font).Width + button.Padding.Horizontal + 4);
-                int columns = ClientSize.Width - Padding.Horizontal >= minimumCell * 6 ? 6 : 3;
-                int rows = actionButtons.Length / columns;
-                if (actionLayout.ColumnCount != columns)
+                int available = ClientSize.Width - Padding.Horizontal;
+                int columns = available >= minimumCell * actionButtons.Length ? actionButtons.Length : 3;
+                int rows = (actionButtons.Length + columns - 1) / columns;
+                if (actionLayout.ColumnCount != columns || !Object.ReferenceEquals(laidOutButtons, actionButtons))
                 {
                     actionLayout.SuspendLayout();
                     actionLayout.Controls.Clear();
@@ -373,13 +478,28 @@ namespace CodexUsageOverlay
                         actionLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / rows));
                     for (int index = 0; index < actionButtons.Length; index++)
                         actionLayout.Controls.Add(actionButtons[index], index % columns, index / columns);
+                    laidOutButtons = actionButtons;
                     actionLayout.ResumeLayout();
                 }
                 int actionHeight = checkButton.Font.Height + checkButton.Padding.Vertical + 10;
-                rootLayout.RowStyles[4].Height = Math.Max(44,
+                rootLayout.RowStyles[5].Height = Math.Max(44,
                     actionLayout.Margin.Top + actionHeight * rows);
             }
             finally { reflowingActions = false; }
+        }
+
+        private void SwitchProductTab()
+        {
+            if (actionButtons == null || stateLabel == null) return;
+            tabStatus[displayedTab] = new[] { stateLabel.Text, installedLabel.Text, latestLabel.Text, detailLabel.Text };
+            displayedTab = productTabs.SelectedIndex;
+            actionButtons = displayedTab == 0 ? codexButtons : displayedTab == 1 ? claudeButtons : claudeStoreButtons;
+            string[] status = tabStatus[displayedTab];
+            stateLabel.Text = status[0]; installedLabel.Text = status[1]; latestLabel.Text = status[2]; detailLabel.Text = status[3];
+            detailToolTip.SetToolTip(detailLabel, detailLabel.Text);
+            progress.Style = tabIndeterminate[displayedTab] ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
+            if (!tabIndeterminate[displayedTab]) progress.Value = tabProgress[displayedTab];
+            ReflowTextRows();
         }
 
         protected override void OnResize(EventArgs e)
@@ -440,6 +560,7 @@ namespace CodexUsageOverlay
                 if (cancel != null) cancel.Cancel();
                 log.Appended -= OnLogAppended;
                 if (detailToolTip != null) detailToolTip.Dispose();
+                if (productIcons != null) productIcons.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -449,6 +570,8 @@ namespace CodexUsageOverlay
             if (busy) return;
             if (cancel != null) cancel.Dispose();
             cancel = new CancellationTokenSource();
+            workTab = displayedTab;
+            cleanupRequested = cleanupCheckbox.Checked;
             SetBusy(true);
             worker = new Thread(delegate ()
             {
@@ -476,6 +599,33 @@ namespace CodexUsageOverlay
             worker.Start();
         }
 
+        private void StartBatch(string action)
+        {
+            int[] selected = productList.Selected();
+            if (selected.Length == 0)
+            {
+                SetStatus("请选择产品", "请先勾选需要检查、下载或更新的产品。", 0, false); return;
+            }
+            StartWork(delegate(CancellationToken token) {
+                SetStatus("任务进行中", "各产品独立检查和并行下载，结果显示在列表中。", 0, true);
+                var batch = new BatchUpdater(log, productList.SetResult, AskProductInUse);
+                batch.Run(action, selected, cleanupRequested, false, token);
+                SetStatus(batch.HadFailures ? "部分任务失败" : "任务结束", "请查看各产品状态和运行日志。", 0, false);
+            });
+        }
+
+        private void StartSelectedInstall()
+        {
+            int[] selected = productList.Selected();
+            if (selected.Length != 1 || selected[0] == 3)
+            {
+                SetStatus("请选择产品", "安装本地包时请选择一个 Codex 或 Claude 产品；Bitwarden 请使用一键更新。", 0, false); return;
+            }
+            if (selected[0] == 0) StartWork(InstallPackage);
+            else if (selected[0] == 1) StartWork(InstallOfficialOnly);
+            else StartWork(InstallClaudeStoreOnly);
+        }
+
         private void CheckForUpdate(CancellationToken token)
         {
             SetStatus("检查中", "正在读取本机与微软官方最新版本…", 0, true);
@@ -484,8 +634,7 @@ namespace CodexUsageOverlay
             string installedText = installed == null ? "本机：未安装" : "本机：" + installed.Version;
             Ui(delegate
             {
-                installedLabel.Text = installedText;
-                latestLabel.Text = "最新：" + latest.VersionText;
+                SetVersions(0, installedText, "最新：" + latest.VersionText);
             });
             bool current = installed != null && latest.Version != null && installed.Version >= latest.Version;
             SetStatus(current ? "已是最新" : "可更新", current
@@ -527,8 +676,10 @@ namespace CodexUsageOverlay
                     SetStatus("下载中", percent + "% · " + Fmt.Size(progressInfo.Downloaded) +
                         " / " + Fmt.Size(progressInfo.Total), percent, false);
                 }, token);
+            bool existedBefore = File.Exists(packagePath);
             downloader.Download(latest.Url, packagePath, latest.SizeBytes,
                 latest.DigestBase64, latest.DigestAlgorithm);
+            if (!existedBefore) packageCleanup.Track(packagePath);
             SetStatus("已下载", "安装包已保存到桌面。", 100, false);
             log.Success("下载完成并已通过摘要校验：" + packagePath);
         }
@@ -539,6 +690,7 @@ namespace CodexUsageOverlay
             token.ThrowIfCancellationRequested();
             SetStatus("安装 Bitwarden", "下载校验已完成，正在调用 Windows 安装服务…", 0, true);
             bool deferred = installBitwarden(destination, token);
+            CleanupInstalledPackage(destination, deferred);
             SetStatus(deferred ? "Bitwarden 待切换" : "Bitwarden 已安装", deferred
                 ? "新版本已就绪，退出 Bitwarden 后会自动生效。"
                 : "Bitwarden 安装完成。", 100, false);
@@ -546,27 +698,195 @@ namespace CodexUsageOverlay
 
         private string DownloadBitwardenPackage(CancellationToken token)
         {
-            SetStatus("Bitwarden", "正在查询 Bitwarden 官方商店安装包…", 0, true);
-            PackageInfo package = StoreApi.FindLatestBitwardenPackage(log, token);
+            return DownloadStorePackage(token, "Bitwarden", StoreApi.FindLatestBitwardenPackage);
+        }
+
+        private void DownloadAndInstallClaude(CancellationToken token)
+        {
+            string destination = downloadClaude(token);
+            claudePackagePath = destination;
+            token.ThrowIfCancellationRequested();
+            SetStatus("安装 Claude", "下载校验已完成，正在调用 Windows 安装服务…", 0, true);
+            bool deferred = installClaude(destination, token);
+            CleanupInstalledPackage(destination, deferred);
+            SetStatus(deferred ? "Claude 待切换" : "Claude 已安装", deferred
+                ? "新版本已就绪，退出 Claude 后会自动生效。" : "Claude 安装完成。", 100, false);
+        }
+
+        private void CheckOfficialClaude(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            SetStatus("检查中", "正在读取已安装版本及官网最新版本…", 0, true);
+            InstalledPackage installed = WinRtAppx.FindInstalled("Claude_pzs8sxrjxfjjc");
+            string arch = StoreApi.LocalArchitecture();
+            if (arch != "x64" && arch != "arm64") throw new NotSupportedException("Claude 官网版仅提供 x64 和 ARM64 安装包。");
+            var probe = new Downloader(delegate(string ignored) { }, delegate(Downloader.Progress ignored) { }, token);
+            var info = probe.Probe("https://claude.ai/api/desktop/win32/" + arch + "/msix/latest/redirect");
+            token.ThrowIfCancellationRequested();
+            Uri destination;
+            string latestVersion = null;
+            if (Uri.TryCreate(info.FinalUrl, UriKind.Absolute, out destination) &&
+                destination.Scheme == Uri.UriSchemeHttps && destination.Host.Equals("downloads.claude.ai", StringComparison.OrdinalIgnoreCase))
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(destination.AbsolutePath,
+                    "^/releases/win32/" + arch + "/([0-9]+(?:\\.[0-9]+){2,3})/");
+                if (match.Success) latestVersion = match.Groups[1].Value;
+            }
+            string latestText = latestVersion == null ? "最新：待下载后验证" : "最新：" + latestVersion + "（待验证）";
+            Ui(delegate { SetVersions(1, installed == null ? "本机：未安装" : "本机：" + installed.Version, latestText); });
+            SetStatus("已检查", latestVersion == null ? "官网未提供可识别的版本号；下载后将验证签名。" :
+                "官网提供版本 " + latestVersion + "；完整安装包下载后会验证签名与身份。", 0, false);
+        }
+
+        private void DownloadOfficialOnly(CancellationToken token)
+        {
+            claudePackagePath = downloadClaude(token);
+            token.ThrowIfCancellationRequested();
+            SetStatus("已下载", "官网完整安装包已保存并通过签名与身份验证。", 100, false);
+        }
+
+        private void InstallOfficialOnly(CancellationToken token)
+        {
+            if (String.IsNullOrWhiteSpace(claudePackagePath) || !File.Exists(claudePackagePath))
+                claudePackagePath = ChoosePackage("选择 Claude 官网版安装包");
+            if (String.IsNullOrWhiteSpace(claudePackagePath)) throw new OperationCanceledException();
+            ClaudeOfficialPackage.Verify(claudePackagePath, StoreApi.LocalArchitecture(), token);
+            token.ThrowIfCancellationRequested();
+            bool deferred = installClaude(claudePackagePath, token);
+            CleanupInstalledPackage(claudePackagePath, deferred);
+            SetStatus(deferred ? "Claude 待切换" : "Claude 已安装", deferred ? "退出 Claude 后自动生效。" : "Claude 安装完成。", 100, false);
+        }
+
+        private void CheckClaudeStore(CancellationToken token)
+        {
+            SetStatus("检查中", "正在查询微软商店版本…", 0, true);
+            InstalledPackage installed = WinRtAppx.FindInstalled(ClaudeProduct.PackageFamilyName);
+            PackageInfo latestStore = StoreApi.FindLatestClaudePackage(log, token);
+            Ui(delegate { SetVersions(2, installed == null ? "本机：未安装" : "本机：" + installed.Version, "最新：" + latestStore.VersionText); });
+            SetStatus("已检查", "商店版最新版本：" + latestStore.VersionText + "。", 0, false);
+        }
+
+        private void DownloadClaudeStoreOnly(CancellationToken token)
+        {
+            storePackagePath = null; storePackage = null;
+            string path = DownloadStorePackage(token, "Claude 商店版", StoreApi.FindLatestClaudePackage,
+                delegate(PackageInfo selected) { storePackage = selected; });
+            token.ThrowIfCancellationRequested(); storePackagePath = path;
+            SetStatus("已下载", "商店版安装包已保存并通过摘要校验。", 100, false);
+        }
+
+        private void InstallClaudeStoreOnly(CancellationToken token)
+        {
+            EnsureNoOfficialClaude();
+            if (String.IsNullOrWhiteSpace(storePackagePath) || !File.Exists(storePackagePath))
+                storePackagePath = ChoosePackage("选择 Claude 商店版安装包");
+            if (String.IsNullOrWhiteSpace(storePackagePath)) throw new OperationCanceledException();
+            if (storePackage == null) storePackage = StoreApi.FindLatestClaudePackage(log, token);
+            if (String.IsNullOrWhiteSpace(storePackage.DigestBase64) ||
+                !(String.Equals(storePackage.DigestAlgorithm, "SHA1", StringComparison.OrdinalIgnoreCase) ||
+                  String.Equals(storePackage.DigestAlgorithm, "SHA256", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("商店版官方摘要不可用，已停止安装。");
+            if ((storePackage.SizeBytes > 0 && new FileInfo(storePackagePath).Length != storePackage.SizeBytes) ||
+                !String.Equals(Downloader.ComputeDigestBase64(storePackagePath, storePackage.DigestAlgorithm), storePackage.DigestBase64, StringComparison.Ordinal))
+                throw new InvalidDataException("商店版安装包摘要不匹配，已停止安装。");
+            token.ThrowIfCancellationRequested(); EnsureNoOfficialClaude();
+            bool deferred = AppxInstaller.Install(storePackagePath, log,
+                delegate(int percent) { SetStatus("安装 Claude 商店版", "正在安装 " + percent + "%", percent, false); },
+                delegate { return AskProductInUse("Claude 商店版"); }, token, "Claude 商店版");
+            CleanupInstalledPackage(storePackagePath, deferred);
+            SetStatus(deferred ? "商店版待切换" : "商店版已安装", deferred ? "退出 Claude 后自动生效。" : "Claude 商店版安装完成。", 100, false);
+        }
+
+        private string ChoosePackage(string title)
+        {
+            return (string)Invoke(new Func<string>(delegate {
+                using (var dialog = new OpenFileDialog { Title = title, InitialDirectory = Paths.PackageDir,
+                    Filter = "MSIX 安装包|*.msix;*.msixbundle|所有文件|*.*", CheckFileExists = true })
+                    return dialog.ShowDialog(this) == DialogResult.OK ? dialog.FileName : null;
+            }));
+        }
+
+        private string DownloadOfficialClaude(CancellationToken token)
+        {
+            if (WinRtAppx.FindInstalled(ClaudeProduct.PackageFamilyName) != null)
+                throw new InvalidOperationException("检测到 Claude 商店版。为避免并存，请继续使用商店版入口。");
+            string arch = StoreApi.LocalArchitecture();
+            if (arch != "x64" && arch != "arm64") throw new NotSupportedException("Claude 官网版仅提供 x64 和 ARM64 安装包。");
+            string url = "https://claude.ai/api/desktop/win32/" + arch + "/msix/latest/redirect";
+            string destination = Path.Combine(Paths.PackageDir, "Claude-official-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".msix");
+            SetStatus("下载 Claude", "正在下载 Anthropic 官方完整安装包…", 0, true);
+            var downloader = new Downloader(delegate(string message) { log.Info(message); }, delegate(Downloader.Progress current) {
+                int percent = current.Total <= 0 ? 0 : (int)Math.Round(current.Downloaded * 100d / current.Total);
+                SetStatus("下载 Claude", percent + "% · " + Fmt.Size(current.Downloaded) + " / " + Fmt.Size(current.Total), percent, current.Total <= 0);
+            }, token, 4L * 1024 * 1024);
+            downloader.Download(url, destination, 0, null, null);
+            SetStatus("验证 Claude", "正在验证 Windows 数字签名及官网版包身份…", 0, true);
+            string version = ClaudeOfficialPackage.Verify(destination, arch, token);
+            packageCleanup.Track(destination);
+            log.Success("Claude 官网版 " + version + " 已下载并通过签名及身份校验。");
+            return destination;
+        }
+
+        private bool InstallClaudePackage(string destination, CancellationToken token)
+        {
+            return AppxInstaller.Install(destination, log,
+                delegate(int percent) { SetStatus("安装 Claude", "正在安装 " + percent + "%", percent, false); },
+                delegate { return AskProductInUse("Claude 官网版"); }, token, "Claude");
+        }
+
+        private void DownloadAndInstallClaudeStore(CancellationToken token)
+        {
+            EnsureNoOfficialClaude();
+            string destination = DownloadStorePackage(token, "Claude 商店版", StoreApi.FindLatestClaudePackage);
+            token.ThrowIfCancellationRequested();
+            EnsureNoOfficialClaude();
+            SetStatus("安装 Claude 商店版", "下载校验已完成，正在调用 Windows 安装服务…", 0, true);
+            bool deferred = AppxInstaller.Install(destination, log,
+                delegate(int percent) { SetStatus("安装 Claude 商店版", "正在安装 " + percent + "%", percent, false); },
+                delegate { return AskProductInUse("Claude 商店版"); }, token, "Claude 商店版");
+            CleanupInstalledPackage(destination, deferred);
+            SetStatus(deferred ? "商店版待切换" : "商店版已安装", deferred ? "退出 Claude 后自动生效。" : "Claude 商店版安装完成。", 100, false);
+        }
+
+        private static void EnsureNoOfficialClaude()
+        {
+            if (WinRtAppx.FindInstalled("Claude_pzs8sxrjxfjjc") != null)
+                throw new InvalidOperationException("检测到 Claude 官网版。为避免并存，请继续使用官网版入口。");
+        }
+
+        private string DownloadStorePackage(CancellationToken token, string product,
+            Func<Logger, CancellationToken, PackageInfo> findPackage)
+        {
+            return DownloadStorePackage(token, product, findPackage, null);
+        }
+
+        private string DownloadStorePackage(CancellationToken token, string product,
+            Func<Logger, CancellationToken, PackageInfo> findPackage, Action<PackageInfo> selected)
+        {
+            SetStatus(product, "正在查询 " + product + " 官方商店安装包…", 0, true);
+            PackageInfo package = findPackage(log, token);
+            if (selected != null) selected(package);
             if (String.IsNullOrWhiteSpace(package.DigestBase64) ||
                 !(String.Equals(package.DigestAlgorithm, "SHA1", StringComparison.OrdinalIgnoreCase) ||
                   String.Equals(package.DigestAlgorithm, "SHA256", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("官方安装包缺少可验证的摘要，已停止自动安装。");
-            log.Info("Bitwarden：" + package.FileName + "（" + package.SizeText + "）。");
+            log.Info(product + "：" + package.FileName + "（" + package.SizeText + "）。");
             StoreApi.PrepareDownload(package, log, token);
             string destination = package.LocalPath(Paths.PackageDir);
             Downloader.EnsureDiskSpace(Paths.PackageDir, package.SizeBytes,
                 delegate(string message) { log.Warn(message); });
-            SetStatus("下载 Bitwarden", "正在下载到桌面：" + package.FileName, 0, false);
+            SetStatus("下载 " + product, "正在下载到桌面：" + package.FileName, 0, false);
             var downloader = new Downloader(delegate(string message) { log.Info(message); },
                 delegate(Downloader.Progress current)
                 {
                     int percent = current.Total <= 0 ? 0 : (int)Math.Round(current.Downloaded * 100d / current.Total);
-                    SetStatus("下载 Bitwarden", percent + "% · " + Fmt.Size(current.Downloaded) +
+                    SetStatus("下载 " + product, percent + "% · " + Fmt.Size(current.Downloaded) +
                         " / " + Fmt.Size(current.Total), percent, false);
                 }, token);
+            bool existedBefore = File.Exists(destination);
             downloader.Download(package.Url, destination, package.SizeBytes, package.DigestBase64, package.DigestAlgorithm);
-            log.Success("Bitwarden 已下载并通过摘要校验：" + destination);
+            if (!existedBefore) packageCleanup.Track(destination);
+            log.Success(product + " 已下载并通过摘要校验：" + destination);
             return destination;
         }
 
@@ -574,7 +894,7 @@ namespace CodexUsageOverlay
         {
             return AppxInstaller.Install(destination, log,
                 delegate(int percent) { SetStatus("安装 Bitwarden", "正在安装 " + percent + "%", percent, false); },
-                delegate { return InUseDecision.DeferToNextExit; }, token, "Bitwarden");
+                delegate { return AskProductInUse("Bitwarden"); }, token, "Bitwarden");
         }
 
         private void InstallPackage(CancellationToken token)
@@ -588,6 +908,7 @@ namespace CodexUsageOverlay
             bool deferred = AppxInstaller.Install(packagePath, log,
                 delegate (int percent) { SetStatus("安装中", "正在安装 " + percent + "%", percent, false); },
                 AskInUseDecision, token);
+            CleanupInstalledPackage(packagePath, deferred);
             SetStatus(deferred ? "等待生效" : "安装完成", deferred
                 ? "完全退出 Codex 后会自动切换到新版本。"
                 : "Codex 已完成更新。", 100, false);
@@ -618,14 +939,18 @@ namespace CodexUsageOverlay
 
         private InUseDecision AskInUseDecision()
         {
-            DialogResult answer = (DialogResult)Invoke(new Func<DialogResult>(delegate
-            {
-                return MessageBox.Show(this,
-                    "Codex 正在运行。\n\n【是】立即关闭 Codex 并安装（未保存内容可能丢失）\n" +
-                    "【否】下载完成后等待下次完全退出 Codex 再生效\n【取消】放弃本次安装",
-                    "Codex 正在运行", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-            }));
+            return AskProductInUse("Codex");
+        }
+
+        private InUseDecision AskProductInUse(string product)
+        {
+            if (IsDisposed) return InUseDecision.Abort;
+            if (InvokeRequired) return (InUseDecision)Invoke(new Func<string, InUseDecision>(AskProductInUse), product);
+            DialogResult answer = MessageBox.Show(this,
+                product + " 正在运行，无法直接安装。\n\n【是】关闭应用并立即更新（未保存内容可能丢失）\n" +
+                "【否】等完全退出应用后再生效\n【取消】放弃本次安装",
+                "是否强制更新", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
             if (answer == DialogResult.Yes) return InUseDecision.ForceShutdown;
             return answer == DialogResult.No ? InUseDecision.DeferToNextExit : InUseDecision.Abort;
         }
@@ -639,22 +964,51 @@ namespace CodexUsageOverlay
                 updateButton.Enabled = !value;
                 downloadButton.Enabled = !value;
                 bitwardenButton.Enabled = !value;
+                claudeButton.Enabled = !value;
+                claudeStoreButton.Enabled = !value;
+                claudeStoreInstallButton.Enabled = !value;
+                cleanupCheckbox.Enabled = !value;
+                proxyCheckbox.Enabled = !value;
+                claudeCheckButton.Enabled = !value; claudeDownloadButton.Enabled = !value; claudeInstallButton.Enabled = !value;
+                storeCheckButton.Enabled = !value; storeDownloadButton.Enabled = !value; storeInstallButton.Enabled = !value;
                 installButton.Enabled = !value;
                 moreButton.Enabled = !value;
+                productList.Enabled = !value;
             });
         }
 
         private void SetStatus(string state, string detail, int percent, bool indeterminate)
         {
+            int target = busy ? workTab : displayedTab;
             Ui(delegate
             {
+                tabStatus[target][0] = state;
+                tabStatus[target][3] = detail;
+                tabIndeterminate[target] = indeterminate;
+                if (!indeterminate) tabProgress[target] = Math.Max(progress.Minimum, Math.Min(progress.Maximum, percent));
+                if (target != displayedTab) return;
                 stateLabel.Text = state;
                 detailLabel.Text = detail;
                 detailToolTip.SetToolTip(detailLabel, detail);
                 progress.Style = indeterminate ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
-                if (!indeterminate) progress.Value = Math.Max(progress.Minimum,
-                    Math.Min(progress.Maximum, percent));
+                if (!indeterminate) progress.Value = tabProgress[target];
             });
+        }
+
+        private void SetVersions(int tab, string installed, string latestText)
+        {
+            tabStatus[tab][1] = installed; tabStatus[tab][2] = latestText;
+            if (displayedTab == tab) { installedLabel.Text = installed; latestLabel.Text = latestText; }
+        }
+
+        private void CleanupInstalledPackage(string path, bool deferred)
+        {
+            if (packageCleanup.DeleteIfEligible(cleanupRequested, deferred, path))
+                log.Info("安装成功，已删除本次下载的安装包。");
+            else if (cleanupRequested && deferred)
+                log.Info("更新尚待生效，保留安装包。");
+            else if (cleanupRequested)
+                log.Info("安装包已保留：不是本次新下载、文件已变化或无法删除。");
         }
 
         private void OnLogAppended(LogEntry entry)

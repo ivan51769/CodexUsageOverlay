@@ -28,6 +28,15 @@ namespace Blues19.CodexInstaller
         public const string FallbackWuCategoryId = "98b94e11-5303-4222-8c4b-8e039b5f9d31";
     }
 
+    public static class ClaudeProduct
+    {
+        public const string StoreProductId = "9P6K58THS811";
+        public const string PackageName = "AnthropicPBC.Claude";
+        public const string PublisherId = "fnn82j28hfe8t";
+        public const string PackageFamilyName = PackageName + "_" + PublisherId;
+        public const string FallbackWuCategoryId = "4a6b0974-ca0c-4154-8da2-8166c30c009c";
+    }
+
     /// <summary>一个可下载的安装包候选。</summary>
     public sealed class PackageInfo
     {
@@ -44,6 +53,7 @@ namespace Blues19.CodexInstaller
         public string DigestAlgorithm;
         public string UpdateId;
         public string RevisionNumber;
+        internal string SourceEndpoint;
         public bool IsBundle;
 
         public string VersionText

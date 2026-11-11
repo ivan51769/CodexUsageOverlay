@@ -40,15 +40,16 @@ namespace Blues19.CodexInstaller
             }
         }
 
-        private static string FilePath { get { return Path.Combine(Paths.BaseDir, "settings.ini"); } }
+        private static string FilePath { get { return Path.Combine(Paths.BaseDir, "updater-network.ini"); } }
 
         private static Settings Load()
         {
             Settings s = new Settings();
             try
             {
-                if (!File.Exists(FilePath)) return s;
-                foreach (string raw in File.ReadAllLines(FilePath, Encoding.UTF8))
+                string input = File.Exists(FilePath) ? FilePath : Path.Combine(Paths.BaseDir, "settings.ini");
+                if (!File.Exists(input)) return s;
+                foreach (string raw in File.ReadAllLines(input, Encoding.UTF8))
                 {
                     string line = raw.Trim();
                     if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;

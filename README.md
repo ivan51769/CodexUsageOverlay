@@ -6,6 +6,12 @@
 
 ### 原生分析数据
 
+下载面板和“更多选项”中的完整更新器在同一页面显示 Codex、Claude 官网版、Claude 商店版和 Bitwarden。勾选需要管理的产品后，只检查勾选项，可并行下载多个安装包；选择会保存。官网版使用 Anthropic 完整 MSIX，验证 Windows 数字签名和包身份；商店版使用微软商店元数据和摘要校验。两个 Claude 版本属于不同包系列，可以同时下载，但不能同时安装。官网版若有更高版本已暂存，会显示尚未生效。
+
+可勾选“Claude 官网走代理，其他直连”：官网及其下载域名使用网络设置中的系统、自动或手动代理，其他更新器请求直连；未找到可用代理时，官网请求报错而不降级直连。该选项默认关闭。应用正在使用、无法直接安装时，可选择关闭应用立即更新、退出后生效或取消。
+
+两个面板均可勾选“更新成功后删除本次下载的安装包”，默认关闭。只有同一更新器任务新下载、未被修改且确认安装成功的包会删除；手动选择的文件、原有文件、失败或等待退出后生效的包均保留。选项会记住；延迟生效后的安装包不会在后台自动删除。
+
 分析入口直接读取 Codex 原生客户端使用的官方 `/wham/usage/daily-token-usage-breakdown` 和 `/wham/analytics/daily-*` 接口，展示产品/模型用量、模型/使用端轮次、技能/插件调用。7 天和 30 天均按 UTC 截止昨天；缺失日期不补零，单位沿用接口返回值，不将百分比或轮次解释成 Token。技能与插件保留原生 Top 10 / Other。
 
 认证只读取 `CODEX_HOME/auth.json`（未配置时为用户 `.codex/auth.json`）中的现有登录态，仅在内存中用于固定 `https://chatgpt.com/backend-api/wham/` 请求，禁止重定向，不保存凭据、不刷新或改写共享登录文件、不上传本地对话。支持 `HTTPS_PROXY`。需要本机已有 Codex 登录态；过期时应在 Codex 重新登录。上述客户端内部接口并非稳定公开 SDK，变化或不可用时会显示错误而非伪造数据。
@@ -182,7 +188,7 @@ Codex 的剩余用量信息需要进入“设置 → 剩余用量”才能查看
 - 兼容 Tibo 状态源的 reset-bank 与高概率重置预告说明格式；单次网络失败时保留有效缓存并每 60 秒重试，超过 30 小时未更新才显示“雷达离线”。
 - 每分钟后台检查一次 GitHub 稳定版 Release；点击主条刷新按钮也立即检查（不重复启动正在进行的请求）。发现新版本时显示 Windows 提醒，点击后校验安装包并覆盖更新，保留设置；不会未经点击自动下载安装。
 - 更新请求读取已有环境代理及常用 `NO_PROXY` 排除项，临时连接失败最多尝试 3 次。旧版若卡在 0% 或连接超时，可从 [Release](https://github.com/ivan51769/CodexUsageOverlay/releases/latest) 手动下载新版安装包覆盖一次。
-- 下载面板增加“安装 Bitwarden”，从 [微软商店](https://www.microsoft.com/store/apps/9PJSDV0VPK04) 获取适配本机架构的官方安装包，分块下载到桌面并校验摘要后自动调用 Windows 安装；不会改变 Codex 的安装目标。Bitwarden 正在使用时默认等待它退出后生效，不强制关闭应用。
+- 下载面板支持从 [微软商店](https://www.microsoft.com/store/apps/9PJSDV0VPK04) 获取并校验 Bitwarden 安装包；应用正在使用时由用户选择是否关闭或等待退出后生效。
 - 未发现现有设置配置时，首次使用会在主用量条旁显示一次四步会话气泡指引；完成、跳过或关闭后不再自动出现，也可在设置中随时重新查看。
 - 单击任意雷达状态块会打开 [Did Codex Reset 中文状态页](https://didcodexreset.com/zh.html)，核对 Tibo 的公开重置计划与历史记录。
 - 右键齿轮会打开彩字主题菜单，可查看当前版本、检查或下载 GitHub 稳定版更新，也可选择“退出程序”并二次确认。
@@ -200,8 +206,8 @@ Codex 的剩余用量信息需要进入“设置 → 剩余用量”才能查看
 
 ## 下载与安装
 
-1. 从 [v1.3.6 安装包](https://github.com/ivan51769/CodexUsageOverlay/raw/refs/heads/main/dist/blues19-CodexUsageOverlay-Setup-1.3.6.exe) 下载 `blues19-CodexUsageOverlay-Setup-1.3.6.exe`。
-2. 同一 `dist` 目录提供 `SHA256SUMS.txt`，可用于校验安装包完整性。
+1. 从 [最新 Release](https://github.com/ivan51769/CodexUsageOverlay/releases/latest) 下载 `blues19-CodexUsageUpdateAssistant-Setup` 安装包。
+2. Release 中的 `SHA256` 校验文件可用于校验安装包完整性。
 3. 双击安装包，按提示完成安装。
 4. 安装结束后工具会自动启动，同时创建桌面快捷方式。
 5. 打开 Codex，悬浮条会出现在窗口顶部菜单栏中央。

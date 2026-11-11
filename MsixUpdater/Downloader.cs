@@ -55,6 +55,7 @@ namespace Blues19.CodexInstaller
         private readonly Action<string> _log;
         private readonly Action<Progress> _onProgress;
         private readonly CancellationToken _cancel;
+        private readonly long _maxRequestBytes;
 
         private long _downloaded;
         private long _total;
@@ -66,10 +67,14 @@ namespace Blues19.CodexInstaller
         private string _hostHeader;    // 探测阶段选定的 Host 头写法，后续所有请求沿用
 
         public Downloader(Action<string> log, Action<Progress> onProgress, CancellationToken cancel)
+            : this(log, onProgress, cancel, 0) { }
+
+        public Downloader(Action<string> log, Action<Progress> onProgress, CancellationToken cancel, long maxRequestBytes)
         {
             _log = log ?? delegate { };
             _onProgress = onProgress ?? delegate { };
             _cancel = cancel;
+            _maxRequestBytes = maxRequestBytes;
         }
 
         public sealed class RemoteInfo
@@ -591,12 +596,13 @@ namespace Blues19.CodexInstaller
                 _cancel.ThrowIfCancellationRequested();
                 long before = have;
                 long from = chunk.Start + have;
+                long to = _maxRequestBytes > 0 ? Math.Min(chunk.End, from + _maxRequestBytes - 1) : chunk.End;
                 Exception error = null;
 
                 try
                 {
                     HttpWebRequest req = Http.CreateGet(url, _hostHeader);
-                    req.AddRange(from, chunk.End);
+                    req.AddRange(from, to);
                     req.Timeout = ConnectTimeoutMs;
                     req.ReadWriteTimeout = IdleTimeoutMs;
 
@@ -648,6 +654,11 @@ namespace Blues19.CodexInstaller
                 Interlocked.Add(ref _downloaded, confirmed - have);
                 have = confirmed;
                 if (have >= chunk.Length) break;
+                if (error == null && to < chunk.End && have - before == to - from + 1)
+                {
+                    idleAttempts = 0;
+                    continue;
+                }
 
                 // 注意：没有异常也可能没下完——服务端提前关闭连接时 Read 直接返回 0。
                 // 这种「安静的提前结束」如果不当成失败处理，外层循环会立刻再发一次请求，

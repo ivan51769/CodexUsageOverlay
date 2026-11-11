@@ -5,6 +5,10 @@ tests/bin/
 
 # Local runtime data
 /usage-cache.ini
+/package-cleanup.ini
+/updater-products.ini
+/updater-proxy-policy.ini
+/updater-network.ini
 **/settings.ini
 **/snapshot.txt
 **/reset-radar-cache.json

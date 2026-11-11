@@ -60,12 +60,31 @@ namespace Blues19.CodexInstaller
         private readonly string _startupAction;
 
         private Label _stateValue, _installedValue, _latestValue, _sizeValue, _hint, _dirLabel;
+        private Label _sourceHint;
         private Label _installerUpdateStatus;
         private ProgressPanel _progress;
         private RichTextBox _logBox;
         private Button _btnCheck, _btnUpdate, _btnDownload, _btnInstallLocal, _btnFolder, _btnOpenLog, _btnNetwork, _btnCancel;
         private Button _btnInstallerUpdate;
         private CheckBox _forceRedownload;
+        private CheckBox _deleteDownloaded;
+        private readonly PackageCleanup _packageCleanup = new PackageCleanup();
+        private bool _cleanupRequested;
+        private TabControl _productTabs;
+        private BatchProductList _productList;
+        private int[] _batchSelection;
+        private ImageList _productIcons;
+        private int _selectedProduct, _workingProduct;
+        private readonly ProductView[] _productViews = { new ProductView(), new ProductView(), new ProductView() };
+        private readonly string[] _claudePaths = new string[3];
+        private PackageInfo _claudeStorePackage;
+        private sealed class ProductView
+        {
+            internal string State = "就绪", Installed = "—", Latest = "—", Size = "—", Hint = "请检查版本。", Caption = "";
+            internal Color StateColor = Color.Empty, BarColor = Color.Empty;
+            internal double Progress;
+            internal bool Indeterminate;
+        }
 
         private Rectangle _closeRect, _minRect;
         private int _hotButton = -1;     // 0=最小化 1=关闭
@@ -92,7 +111,14 @@ namespace Blues19.CodexInstaller
             if (Math.Abs(scale - _scale) < 0.001f) return;
             _scaleOverride = scale;
             Controls.Clear();
+            if (_productIcons != null) _productIcons.Dispose();
             BuildUi();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _productIcons != null) { _productIcons.Dispose(); _productIcons = null; }
+            base.Dispose(disposing);
         }
 
         public MainForm(Logger log, string startupAction)
@@ -224,7 +250,7 @@ namespace Blues19.CodexInstaller
         {
             using (Font titleFont = UiRendering.CreateTextFont(UiRendering.PreferredFontName, 10.5F, FontStyle.Regular))
             {
-                TextRenderer.DrawText(g, "Codex 桌面版 MSIX 更新", titleFont,
+                TextRenderer.DrawText(g, "桌面应用完整更新器", titleFont,
                     new Rectangle(S(PadDip), 0, S(400), CaptionHeight), Ink,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
             }
@@ -361,7 +387,7 @@ namespace Blues19.CodexInstaller
         {
             SuspendLayout();
 
-            Text = "Codex 用量与更新助手 · Codex MSIX 更新";
+            Text = "桌面应用完整更新器";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.None;
             BackColor = Surface;
@@ -375,7 +401,7 @@ namespace Blues19.CodexInstaller
             _scale = DetectScale();
             Font = UiRendering.CreateTextFont(UiRendering.PreferredFontName, 9F, FontStyle.Regular);
 
-            ClientSize = new Size(S(900), S(692));
+            ClientSize = new Size(S(900), S(810));
             MinimumSize = new Size(S(760), S(600));
             DoubleBuffered = true;
             SetStyle(ControlStyles.ResizeRedraw, true);
@@ -386,14 +412,34 @@ namespace Blues19.CodexInstaller
             int pad = S(PadDip);
             int contentWidth = ClientSize.Width - pad * 2;
 
-            int brandY = CaptionHeight + S(10);
+            _productTabs = new TabControl();
+            _productTabs.Location = new Point(pad, CaptionHeight + S(5));
+            _productTabs.Size = new Size(contentWidth, S(30));
+            _productTabs.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _productIcons = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(16, 16) };
+            using (Stream c = Assembly.GetExecutingAssembly().GetManifestResourceStream("CodexUsageOverlay.CodexTab.png"))
+            using (Stream a = Assembly.GetExecutingAssembly().GetManifestResourceStream("CodexUsageOverlay.ClaudeTab.png"))
+            using (Image ci = Image.FromStream(c)) using (Image ai = Image.FromStream(a))
+            { _productIcons.Images.Add((Image)ci.Clone()); _productIcons.Images.Add((Image)ai.Clone()); }
+            _productTabs.ImageList = _productIcons;
+            _productTabs.TabPages.Add("Codex"); _productTabs.TabPages.Add("Claude 官网版"); _productTabs.TabPages.Add("Claude 商店版");
+            _productTabs.TabPages[0].ImageIndex = 0; _productTabs.TabPages[1].ImageIndex = 1; _productTabs.TabPages[2].ImageIndex = 1;
+            _productTabs.SelectedIndex = _selectedProduct;
+            _productTabs.SelectedIndexChanged += delegate { SwitchProduct(); };
+            _productList = new BatchProductList();
+            _productList.Location = new Point(pad, CaptionHeight + S(4));
+            _productList.Size = new Size(contentWidth, S(105));
+            _productList.Dock = DockStyle.None;
+            _productList.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            Controls.Add(_productList);
+            int brandY = CaptionHeight + S(115);
             int brandH = S(58);
             Controls.Add(NewBrandPanel(pad, brandY, contentWidth, brandH));
 
             int top = brandY + brandH + S(10);
-            Label sub = NewLabel("直连微软官方分发服务器获取离线安装包，无需浏览器、无需 Node.js",
+            _sourceHint = NewLabel("从微软或 Anthropic 官方获取安装包；勾选需要下载或更新的产品。",
                 pad + S(2), top, 9F, FontStyle.Regular, Muted);
-            Controls.Add(sub);
+            Controls.Add(_sourceHint);
 
             _dirLabel = NewClippedLabel("安装包保存到桌面：" + Paths.PackageDir, pad + S(2), top + S(24),
                 contentWidth - S(4), 8.5F, FontStyle.Regular, Muted);
@@ -493,6 +539,19 @@ namespace Blues19.CodexInstaller
             _forceRedownload.FlatStyle = FlatStyle.Standard;
             _forceRedownload.Location = new Point(pad + S(2), y + S(46));
             Controls.Add(_forceRedownload);
+
+            _deleteDownloaded = new CheckBox();
+            _deleteDownloaded.Text = "更新成功后删除本次下载的安装包";
+            _deleteDownloaded.ForeColor = Muted;
+            _deleteDownloaded.BackColor = Color.Transparent;
+            _deleteDownloaded.AutoSize = true;
+            _deleteDownloaded.Location = new Point(pad + S(325), y + S(46));
+            _deleteDownloaded.Checked = PackageCleanup.Enabled;
+            _deleteDownloaded.CheckedChanged += delegate {
+                try { PackageCleanup.Enabled = _deleteDownloaded.Checked; }
+                catch (Exception ex) { _log.Warn("无法保存安装包清理选项：" + ex.Message); }
+            };
+            Controls.Add(_deleteDownloaded);
 
             Label logTitle = NewLabel("运行日志", pad, y + S(72), 10F, FontStyle.Regular, Ink);
             Controls.Add(logTitle);
@@ -689,7 +748,7 @@ namespace Blues19.CodexInstaller
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
-                dlg.ClientSize = new Size(S(470), S(276));
+                dlg.ClientSize = new Size(S(470), S(310));
                 dlg.BackColor = Surface;
                 dlg.Font = Font;
 
@@ -705,6 +764,12 @@ namespace Blues19.CodexInstaller
                 RadioButton rNone = NewRadio("强制直连，不使用代理", S(18), S(186));
                 dlg.Controls.Add(rSystem); dlg.Controls.Add(rAuto);
                 dlg.Controls.Add(rManual); dlg.Controls.Add(rNone);
+                CheckBox splitProxy = new CheckBox();
+                splitProxy.Text = "Claude 官网走代理，其他产品直连";
+                splitProxy.AutoSize = true;
+                splitProxy.Location = new Point(S(18), S(218));
+                splitProxy.Checked = ProductProxyPolicy.Enabled;
+                dlg.Controls.Add(splitProxy);
 
                 TextBox box = new TextBox();
                 box.Location = new Point(S(122), S(122));
@@ -740,11 +805,11 @@ namespace Blues19.CodexInstaller
                     default: rSystem.Checked = true; break;
                 }
 
-                Button ok = NewButton("保存", S(254), S(226), S(96), S(32), Primary);
+                Button ok = NewButton("保存", S(254), S(260), S(96), S(32), Primary);
                 ok.DialogResult = DialogResult.OK;
                 dlg.Controls.Add(ok);
 
-                Button cancel = NewButton("取消", S(358), S(226), S(96), S(32), Stone);
+                Button cancel = NewButton("取消", S(358), S(260), S(96), S(32), Stone);
                 cancel.DialogResult = DialogResult.Cancel;
                 dlg.Controls.Add(cancel);
 
@@ -759,6 +824,8 @@ namespace Blues19.CodexInstaller
                 else s.Mode = ProxyMode.System;
                 s.ManualProxy = box.Text.Trim();
                 s.Save();
+                try { ProductProxyPolicy.Enabled = splitProxy.Checked; }
+                catch (Exception ex) { _log.Warn("无法保存代理分流选项：" + ex.Message); }
 
                 _log.Step("网络设置已更新：" + s.Describe());
             }
@@ -854,11 +921,50 @@ namespace Blues19.CodexInstaller
 
         private void SetState(string text, Color color, string hint)
         {
-            UiInvoke(delegate
+            ProductUi(delegate
             {
                 _stateValue.Text = text;
                 _stateValue.ForeColor = color;
                 if (hint != null) _hint.Text = hint;
+            });
+        }
+
+        private void SaveProductView(int product)
+        {
+            var v = _productViews[product];
+            v.State = _stateValue.Text; v.StateColor = _stateValue.ForeColor;
+            v.Installed = _installedValue.Text; v.Latest = _latestValue.Text; v.Size = _sizeValue.Text; v.Hint = _hint.Text;
+            v.Progress = _progress.Value; v.Caption = _progress.Caption; v.Indeterminate = _progress.Indeterminate; v.BarColor = _progress.BarColor;
+        }
+
+        private void RestoreProductView(int product)
+        {
+            var v = _productViews[product];
+            _stateValue.Text = v.State; _stateValue.ForeColor = v.StateColor.IsEmpty ? Ink : v.StateColor;
+            _installedValue.Text = v.Installed; _latestValue.Text = v.Latest; _sizeValue.Text = v.Size; _hint.Text = v.Hint;
+            _progress.Value = v.Progress; _progress.Caption = v.Caption; _progress.Indeterminate = v.Indeterminate;
+            _progress.BarColor = v.BarColor.IsEmpty ? Primary : v.BarColor;
+        }
+
+        private void SwitchProduct()
+        {
+            if (_stateValue == null) return;
+            SaveProductView(_selectedProduct);
+            _selectedProduct = _productTabs.SelectedIndex;
+            RestoreProductView(_selectedProduct);
+            _sourceHint.Text = _selectedProduct == 1 ? "从 Anthropic 官网下载完整 MSIX，并验证签名和包身份。" :
+                _selectedProduct == 2 ? "从微软商店获取 Claude 商店版，安装前校验官方摘要。" :
+                "直连微软官方分发服务器获取离线安装包，无需浏览器、无需 Node.js";
+            if (!_busy) { _latest = null; _installed = null; }
+        }
+
+        private void ProductUi(Action action)
+        {
+            int target = _workingProduct;
+            UiInvoke(delegate {
+                if (target == _selectedProduct) { action(); return; }
+                SaveProductView(_selectedProduct); RestoreProductView(target);
+                action(); SaveProductView(target); RestoreProductView(_selectedProduct);
             });
         }
 
@@ -873,16 +979,30 @@ namespace Blues19.CodexInstaller
                 _btnInstallLocal.Enabled = !busy;
                 _btnNetwork.Enabled = !busy;
                 _forceRedownload.Enabled = !busy;
+                _deleteDownloaded.Enabled = !busy;
+                _productList.Enabled = !busy;
                 _btnCancel.Enabled = busy;
-                if (!busy) _progress.Indeterminate = false;
+                if (!busy) ProductUi(delegate { _progress.Indeterminate = false; });
             });
         }
 
         private void StartWork(string action)
         {
             if (_busy) return;
+            _batchSelection = _productList.Selected();
+            if (_batchSelection.Length == 0)
+            {
+                MessageBox.Show(this, "请先勾选需要操作的产品。", "桌面应用更新器"); return;
+            }
+            if (action == "install-local" && (_batchSelection.Length != 1 || _batchSelection[0] == 3))
+            {
+                MessageBox.Show(this, "安装本地包时请选择一个 Codex 或 Claude 产品。", "桌面应用更新器"); return;
+            }
+            if (action == "install-local") _selectedProduct = _batchSelection[0];
+            _workingProduct = _selectedProduct;
             CancellationTokenSource previous = _cancel;
             _cancel = new CancellationTokenSource();
+            _cleanupRequested = _deleteDownloaded.Checked;
             if (previous != null) { try { previous.Dispose(); } catch { } }
             SetBusy(true);
             _mode = action;
@@ -898,7 +1018,7 @@ namespace Blues19.CodexInstaller
                     _finalState = "cancelled";
                     _log.Warn("操作已被用户取消。");
                     SetState("已取消", Amber, "操作已取消，可以重新发起。");
-                    UiInvoke(delegate { _progress.Caption = "已取消"; });
+                    ProductUi(delegate { _progress.Caption = "已取消"; });
                     WriteStatus("cancelled", "操作已取消");
                 }
                 catch (Exception ex)
@@ -907,7 +1027,7 @@ namespace Blues19.CodexInstaller
                     foreach (string line in ex.Message.Split('\n')) _log.Error(line.TrimEnd());
                     if (ex.InnerException != null) _log.Error("底层原因：" + ex.InnerException.Message);
                     SetState("失败", Danger, FirstLine(ex.Message));
-                    UiInvoke(delegate
+                    ProductUi(delegate
                     {
                         _progress.Indeterminate = false;
                         _progress.BarColor = Danger;
@@ -945,7 +1065,17 @@ namespace Blues19.CodexInstaller
 
         private void RunAction(string action, CancellationToken cancel)
         {
-            UiInvoke(delegate { _progress.BarColor = Primary; });
+            if (action != "install-local")
+            {
+                var batch = new BatchUpdater(_log, _productList.SetResult, AskProductInUse);
+                batch.Run(action, _batchSelection, _cleanupRequested, ReadForceRedownload(), cancel);
+                _finalState = batch.HadFailures ? "failed" : "success";
+                SetState(batch.HadFailures ? "部分失败" : "任务结束", batch.HadFailures ? Danger : Good, "请查看上方各产品的状态与运行日志。");
+                _log.Info("任务结束，请查看各产品状态。");
+                return;
+            }
+            ProductUi(delegate { _progress.BarColor = Primary; });
+            if (_workingProduct != 0) { RunClaudeAction(action, cancel); return; }
 
             switch (action)
             {
@@ -972,24 +1102,166 @@ namespace Blues19.CodexInstaller
             }
         }
 
+        private void RunClaudeAction(string action, CancellationToken cancel)
+        {
+            if (action == "check") { CheckClaude(cancel); return; }
+            if (action == "install-local")
+            {
+                string path = _claudePaths[_workingProduct];
+                if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) path = ChooseClaudePackage();
+                if (String.IsNullOrWhiteSpace(path)) throw new OperationCanceledException();
+                InstallClaude(path, cancel); return;
+            }
+            bool updateAvailable = CheckClaude(cancel);
+            if (action == "update" && !updateAvailable) return;
+            string downloaded = DownloadClaude(cancel);
+            if (action == "update") InstallClaude(downloaded, cancel);
+        }
+
+        private bool CheckClaude(CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            string family = _workingProduct == 1 ? "Claude_pzs8sxrjxfjjc" : ClaudeProduct.PackageFamilyName;
+            InstalledPackage installed = WinRtAppx.FindInstalled(family);
+            string installedText = installed == null ? "未安装" : installed.Version.ToString();
+            SetState("检查中", Primary, "正在查询最新版本…");
+            ProductUi(delegate { _installedValue.Text = installedText; _progress.Indeterminate = true; });
+            string latestText;
+            string sizeText;
+            Version latestVersion = null;
+            if (_workingProduct == 2)
+            {
+                _claudeStorePackage = StoreApi.FindLatestClaudePackage(_log, cancel);
+                latestText = _claudeStorePackage.VersionText; sizeText = _claudeStorePackage.SizeText;
+                latestVersion = _claudeStorePackage.Version;
+            }
+            else
+            {
+                string arch = StoreApi.LocalArchitecture();
+                if (arch != "x64" && arch != "arm64") throw new NotSupportedException("官网版仅支持 x64 和 ARM64。");
+                var probe = new Downloader(delegate(string ignored) { }, delegate(Downloader.Progress ignored) { }, cancel);
+                var info = probe.Probe("https://claude.ai/api/desktop/win32/" + arch + "/msix/latest/redirect");
+                cancel.ThrowIfCancellationRequested();
+                Uri uri; latestText = "下载后验证"; sizeText = info.Size > 0 ? Fmt.Size(info.Size) : "未知";
+                if (Uri.TryCreate(info.FinalUrl, UriKind.Absolute, out uri) && uri.Scheme == Uri.UriSchemeHttps &&
+                    uri.Host.Equals("downloads.claude.ai", StringComparison.OrdinalIgnoreCase))
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(uri.AbsolutePath, "^/releases/win32/" + arch + "/([0-9]+(?:\\.[0-9]+){2,3})/");
+                    if (match.Success)
+                    {
+                        latestText = match.Groups[1].Value + "（待验证）";
+                        Version parsed;
+                        if (Version.TryParse(match.Groups[1].Value, out parsed))
+                            latestVersion = new Version(parsed.Major, parsed.Minor, Math.Max(0, parsed.Build), Math.Max(0, parsed.Revision));
+                    }
+                }
+            }
+            string shown = latestText, shownSize = sizeText;
+            ProductUi(delegate { _latestValue.Text = shown; _sizeValue.Text = shownSize; _progress.Indeterminate = false; });
+            bool current = installed != null && latestVersion != null && installed.Version >= latestVersion;
+            SetState(current ? "已是最新" : "已检查", Good, "最新版本：" + latestText + (_workingProduct == 1 ? "；下载后验证签名与身份。" : "。"));
+            _log.Info("Claude " + (_workingProduct == 1 ? "官网版" : "商店版") + "：本机 " + installedText + "，最新 " + latestText);
+            _finalState = "success";
+            return !current;
+        }
+
+        private string DownloadClaude(CancellationToken cancel)
+        {
+            int product = _workingProduct;
+            string arch = StoreApi.LocalArchitecture();
+            string url; string digest = null, algorithm = null; long size = 0;
+            string fileName;
+            if (product == 1)
+            {
+                if (WinRtAppx.FindInstalled(ClaudeProduct.PackageFamilyName) != null)
+                    throw new InvalidOperationException("检测到 Claude 商店版；为避免并存，请使用商店版入口。");
+                if (arch != "x64" && arch != "arm64") throw new NotSupportedException("官网版仅支持 x64 和 ARM64。");
+                url = "https://claude.ai/api/desktop/win32/" + arch + "/msix/latest/redirect";
+                fileName = "Claude-official-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".msix";
+            }
+            else
+            {
+                if (_claudeStorePackage == null) _claudeStorePackage = StoreApi.FindLatestClaudePackage(_log, cancel);
+                var p = _claudeStorePackage;
+                if (String.IsNullOrEmpty(p.DigestBase64) || !(String.Equals(p.DigestAlgorithm, "SHA1", StringComparison.OrdinalIgnoreCase) || String.Equals(p.DigestAlgorithm, "SHA256", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("官方摘要不可用，已停止下载。");
+                StoreApi.PrepareDownload(p, _log, cancel); url = p.Url; size = p.SizeBytes; digest = p.DigestBase64; algorithm = p.DigestAlgorithm;
+                fileName = p.FileName;
+                if (File.Exists(Path.Combine(Paths.PackageDir, fileName)))
+                    fileName = Path.GetFileNameWithoutExtension(fileName) + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + Path.GetExtension(fileName);
+            }
+            string path = Path.Combine(Paths.PackageDir, fileName);
+            Downloader.EnsurePathLength(path);
+            Downloader.EnsureDiskSpace(Paths.PackageDir, size, delegate(string message) { _log.Warn(message); });
+            SetState("下载中", Primary, "正在下载安装包…");
+            var downloader = new Downloader(delegate(string message) { _log.Info(message); }, delegate(Downloader.Progress p) {
+                double ratio = p.Total > 0 ? (double)p.Downloaded / p.Total : 0;
+                string caption = p.Total > 0 ? (int)Math.Round(ratio * 100) + "%  " + Fmt.Size(p.Downloaded) + " / " + Fmt.Size(p.Total) : Fmt.Size(p.Downloaded);
+                ProductUi(delegate { _progress.Value = ratio; _progress.Caption = caption; });
+            }, cancel, product == 1 ? 4L * 1024 * 1024 : 0);
+            downloader.Download(url, path, size, digest, algorithm);
+            if (product == 1) ClaudeOfficialPackage.Verify(path, arch, cancel);
+            _packageCleanup.Track(path); _claudePaths[product] = path;
+            SetState("下载完成", Good, "安装包已保存并通过校验。");
+            ProductUi(delegate { _progress.Indeterminate = false; _progress.Value = 1; _progress.Caption = "下载完成"; });
+            _log.Success("Claude 安装包已通过校验：" + path);
+            _finalState = "success";
+            return path;
+        }
+
+        private string ChooseClaudePackage()
+        {
+            if (InvokeRequired) return (string)Invoke(new Func<string>(ChooseClaudePackage));
+            using (var dialog = new OpenFileDialog { Title = "选择当前产品的安装包", InitialDirectory = Paths.PackageDir,
+                Filter = "MSIX 安装包|*.msix;*.msixbundle|所有文件|*.*", CheckFileExists = true })
+                return dialog.ShowDialog(this) == DialogResult.OK ? dialog.FileName : null;
+        }
+
+        private void InstallClaude(string path, CancellationToken cancel)
+        {
+            string name = _workingProduct == 1 ? "Claude 官网版" : "Claude 商店版";
+            if (_workingProduct == 1) ClaudeOfficialPackage.Verify(path, StoreApi.LocalArchitecture(), cancel);
+            else
+            {
+                if (WinRtAppx.FindInstalled("Claude_pzs8sxrjxfjjc") != null)
+                    throw new InvalidOperationException("检测到 Claude 官网版；为避免并存，请使用官网版入口。");
+                if (_claudeStorePackage == null) _claudeStorePackage = StoreApi.FindLatestClaudePackage(_log, cancel);
+                if (String.IsNullOrWhiteSpace(_claudeStorePackage.DigestBase64) ||
+                    !(String.Equals(_claudeStorePackage.DigestAlgorithm, "SHA1", StringComparison.OrdinalIgnoreCase) || String.Equals(_claudeStorePackage.DigestAlgorithm, "SHA256", StringComparison.OrdinalIgnoreCase)) ||
+                    !String.Equals(Downloader.ComputeDigestBase64(path, _claudeStorePackage.DigestAlgorithm), _claudeStorePackage.DigestBase64, StringComparison.Ordinal))
+                    throw new InvalidDataException("商店版安装包摘要不符，已停止安装。");
+            }
+            cancel.ThrowIfCancellationRequested();
+            SetState("安装中", Primary, "正在调用系统部署服务…");
+            bool deferred = AppxInstaller.Install(path, _log, delegate(int percent) {
+                ProductUi(delegate { _progress.Value = percent / 100d; _progress.Caption = "正在安装 " + percent + "%"; });
+            }, delegate { return AskProductInUse(name); }, cancel, name);
+            bool deleted = _packageCleanup.DeleteIfEligible(_cleanupRequested, deferred, path);
+            SetState(deferred ? "等待生效" : "安装完成", deferred ? Amber : Good,
+                deferred ? "完全退出 Claude 后自动生效；安装包已保留。" : deleted ? "安装完成，已删除本次下载的安装包。" : "安装完成，安装包已保留。");
+            ProductUi(delegate { _progress.Indeterminate = false; _progress.Value = 1; _progress.Caption = deferred ? "等待生效" : "安装完成"; });
+            _log.Success(name + (deferred ? " 已暂存，等待退出后生效。" : " 安装完成。"));
+            _finalState = "success";
+        }
+
         // ---------------- 具体流程 ----------------
 
         private bool DoCheck(CancellationToken cancel)
         {
             _finalState = "running";
             SetState("检查中", Primary, "正在读取本机已安装版本…");
-            UiInvoke(delegate { _progress.Indeterminate = true; _progress.Caption = "正在查询"; });
+            ProductUi(delegate { _progress.Indeterminate = true; _progress.Caption = "正在查询"; });
             WriteStatus("running", "正在检查更新");
 
             _installed = AppxInstaller.GetInstalled(_log);
             string installedText = _installed != null ? _installed.Version.ToString() : "未安装";
             _log.Step("本机已安装版本：" + installedText);
-            UiInvoke(delegate { _installedValue.Text = installedText; });
+            ProductUi(delegate { _installedValue.Text = installedText; });
 
             SetState("检查中", Primary, "正在向微软官方服务器查询最新版本…");
             _latest = StoreApi.FindLatestPackage(_log, cancel);
 
-            UiInvoke(delegate
+            ProductUi(delegate
             {
                 _latestValue.Text = _latest.VersionText;
                 _sizeValue.Text = _latest.SizeText;
@@ -1001,7 +1273,7 @@ namespace Blues19.CodexInstaller
             {
                 _finalState = "success";
                 SetState("已是最新", Good, "当前已安装 " + installedText + "，无需更新。");
-                UiInvoke(delegate { _progress.Value = 1; _progress.Caption = "已是最新版本"; });
+                ProductUi(delegate { _progress.Value = 1; _progress.Caption = "已是最新版本"; });
                 _log.Success("当前已是最新版本，无需更新。");
                 WriteStatus("success", "已是最新版本");
                 return false;
@@ -1035,6 +1307,7 @@ namespace Blues19.CodexInstaller
             if (_latest == null) throw new InvalidOperationException("请先执行检查更新。");
 
             string savePath = _latest.LocalPath(Paths.PackageDir);
+            bool existedBefore = File.Exists(savePath);
             bool force = ReadForceRedownload();
 
             if (force && File.Exists(savePath))
@@ -1051,7 +1324,7 @@ namespace Blues19.CodexInstaller
                 {
                     _log.Success("本地已存在完整安装包，跳过下载：" + fi.Name);
                     SetState("下载完成", Good, "已使用本地安装包：" + fi.Name);
-                    UiInvoke(delegate { _progress.Value = 1; _progress.Caption = "已就绪（本地文件）"; });
+                    ProductUi(delegate { _progress.Value = 1; _progress.Caption = "已就绪（本地文件）"; });
                     return savePath;
                 }
                 _log.Warn(sizeOk
@@ -1081,7 +1354,7 @@ namespace Blues19.CodexInstaller
                             Fmt.Speed(p.SpeedBytesPerSec), Fmt.Eta(p.Total - p.Downloaded, p.SpeedBytesPerSec))
                         : string.Format("已下载 {0}   {1}", Fmt.Size(p.Downloaded), Fmt.Speed(p.SpeedBytesPerSec));
 
-                    UiInvoke(delegate
+                    ProductUi(delegate
                     {
                         _progress.Value = ratio;
                         _progress.Caption = caption;
@@ -1100,11 +1373,12 @@ namespace Blues19.CodexInstaller
             DateTime started = DateTime.UtcNow;
             downloader.Download(_latest.Url, savePath, _latest.SizeBytes,
                 _latest.DigestBase64, _latest.DigestAlgorithm);
+            if (!existedBefore) _packageCleanup.Track(savePath);
             TimeSpan cost = DateTime.UtcNow - started;
 
             _log.Success("下载完成，用时 " + Fmt.Duration(cost) + "：" + savePath);
             SetState("下载完成", Good, "安装包已保存到桌面。");
-            UiInvoke(delegate { _progress.Value = 1; _progress.Caption = "下载完成"; });
+            ProductUi(delegate { _progress.Value = 1; _progress.Caption = "下载完成"; });
             WriteStatus("success", "下载完成", 100);
             _finalState = "success";
             return savePath;
@@ -1113,14 +1387,14 @@ namespace Blues19.CodexInstaller
         private void DoInstall(string packagePath, CancellationToken cancel)
         {
             SetState("安装中", Primary, "正在调用系统部署服务安装，请稍候…");
-            UiInvoke(delegate { _progress.Indeterminate = true; _progress.Caption = "正在安装"; });
+            ProductUi(delegate { _progress.Indeterminate = true; _progress.Caption = "正在安装"; });
             WriteStatus("running", "正在安装");
             _log.Step("开始安装：" + Path.GetFileName(packagePath));
 
             bool deferred = AppxInstaller.Install(packagePath, _log,
                 delegate (int percent)
                 {
-                    UiInvoke(delegate
+                    ProductUi(delegate
                     {
                         _progress.Indeterminate = false;
                         _progress.Value = percent / 100.0;
@@ -1138,7 +1412,7 @@ namespace Blues19.CodexInstaller
             {
                 _log.Success("新版本已铺设完成，完全退出 Codex 后再次打开即为新版本。");
                 SetState("等待生效", Amber, "新版本已就位，完全退出 Codex 后重新打开即可生效。");
-                UiInvoke(delegate
+                ProductUi(delegate
                 {
                     _progress.Indeterminate = false;
                     _progress.Value = 1;
@@ -1148,9 +1422,11 @@ namespace Blues19.CodexInstaller
                 return;
             }
 
-            _log.Success("安装完成" + (version.Length > 0 ? "，当前版本 " + version : "") + "。安装包已保留在桌面。");
+            bool deleted = _packageCleanup.DeleteIfEligible(_cleanupRequested, false, packagePath);
+            _log.Success("安装完成" + (version.Length > 0 ? "，当前版本 " + version : "") +
+                (deleted ? "。已删除本次下载的安装包。" : "。安装包已保留。"));
             SetState("安装完成", Good, "Codex 已更新到 " + version + "。");
-            UiInvoke(delegate
+            ProductUi(delegate
             {
                 _progress.Indeterminate = false;
                 _progress.Value = 1;
@@ -1166,20 +1442,25 @@ namespace Blues19.CodexInstaller
         /// </summary>
         private InUseDecision AskInUseDecision()
         {
+            return AskProductInUse("Codex");
+        }
+
+        private InUseDecision AskProductInUse(string product)
+        {
             if (IsDisposed) return InUseDecision.Abort;
             try
             {
-                if (InvokeRequired) return (InUseDecision)Invoke(new Func<InUseDecision>(AskInUseDecision));
+                if (InvokeRequired) return (InUseDecision)Invoke(new Func<string, InUseDecision>(AskProductInUse), product);
             }
             catch (ObjectDisposedException) { return InUseDecision.Abort; }
             catch (InvalidOperationException) { return InUseDecision.Abort; }
 
             DialogResult answer = MessageBox.Show(this,
-                "Codex 正在运行，系统无法直接替换它的文件。\n\n" +
-                "【是】立即关闭 Codex 并完成安装（未保存的内容可能丢失）\n" +
-                "【否】先装好，等你下次完全退出 Codex 后自动生效\n" +
+                product + " 正在运行，系统无法直接替换它的文件。\n\n" +
+                "【是】关闭应用并立即更新（未保存内容可能丢失）\n" +
+                "【否】先装好，等你完全退出应用后自动生效\n" +
                 "【取消】放弃本次安装",
-                "Codex 正在运行", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning,
+                "是否强制更新", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
 
             if (answer == DialogResult.Yes) return InUseDecision.ForceShutdown;

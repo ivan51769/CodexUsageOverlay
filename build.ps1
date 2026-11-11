@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $outputDir = Join-Path $projectRoot 'bin'
-$appVersion = '1.4.71'
+$appVersion = '1.4.72'
 $distributionExeName = "blues19-CodexUsageUpdateAssistant-v$appVersion.exe"
 $logoPath = Join-Path $projectRoot 'installer-assets\brand-logo.png'
 $qrCodePath = Join-Path $projectRoot 'installer-assets\wechat-qr.jpg'
@@ -51,6 +51,9 @@ New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
     "/win32icon:$iconPath" `
     "/win32manifest:$manifestPath" `
     "/resource:$logoPath,CodexUsageOverlay.BrandLogo.png" `
+    "/resource:$projectRoot\installer-assets\claude-tab.png,CodexUsageOverlay.ClaudeTab.png" `
+    "/resource:$projectRoot\installer-assets\codex-tab.png,CodexUsageOverlay.CodexTab.png" `
+    "/resource:$projectRoot\installer-assets\bitwarden-tab.png,CodexUsageOverlay.BitwardenTab.png" `
     "/resource:$logoPath,Blues19.CodexInstaller.WeChatLogo.png" `
     "/resource:$qrCodePath,CodexUsageOverlay.WeChatQr.jpg" `
     /reference:System.dll `
@@ -86,7 +89,9 @@ New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
     (Join-Path $projectRoot 'CodexAnalysisForm.cs') `
     (Join-Path $projectRoot 'CodexMsixUpdatePanelForm.cs') `
     (Join-Path $projectRoot 'MsixUpdater\EmbeddedUpdaterHost.cs') `
+    (Join-Path $projectRoot 'MsixUpdater\BatchUpdater.cs') `
     (Join-Path $projectRoot 'MsixUpdater\AppxInstaller.cs') `
+    (Join-Path $projectRoot 'MsixUpdater\ClaudeOfficialPackage.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Downloader.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Fe3Client.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Glass.cs') `
@@ -96,6 +101,7 @@ New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
     (Join-Path $projectRoot 'MsixUpdater\Logger.cs') `
     (Join-Path $projectRoot 'MsixUpdater\MainForm.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Models.cs') `
+    (Join-Path $projectRoot 'MsixUpdater\PackageCleanup.cs') `
     (Join-Path $projectRoot 'MsixUpdater\ProgressPanel.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Settings.cs') `
     (Join-Path $projectRoot 'MsixUpdater\StoreApi.cs') `

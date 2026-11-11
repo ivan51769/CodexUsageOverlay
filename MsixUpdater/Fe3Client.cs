@@ -51,7 +51,6 @@ namespace Blues19.CodexInstaller
         /// 免得为几个用不到的架构白跑几次请求）。
         /// </summary>
         /// <summary>查询阶段实际用上的节点，换取直链时要沿用同一个。</summary>
-        private static string _endpoint = Fe3Url;
 
         public static List<PackageInfo> QueryPackages(string categoryId, Logger log, CancellationToken cancel)
         {
@@ -68,7 +67,6 @@ namespace Blues19.CodexInstaller
                 endpoint = Fe3Fallback;
                 cookie = GetCookie(endpoint, cancel);
             }
-            _endpoint = endpoint;
 
             Dictionary<string, LeafUpdate> leaves = new Dictionary<string, LeafUpdate>(StringComparer.OrdinalIgnoreCase);
             HashSet<string> seenRevisions = new HashSet<string>(StringComparer.Ordinal);
@@ -96,7 +94,7 @@ namespace Blues19.CodexInstaller
             foreach (LeafUpdate leaf in leaves.Values)
             {
                 PackageInfo pkg = ToPackageInfo(leaf);
-                if (pkg != null) packages.Add(pkg);
+                if (pkg != null) { pkg.SourceEndpoint = endpoint; packages.Add(pkg); }
             }
 
             if (packages.Count == 0)
@@ -113,7 +111,7 @@ namespace Blues19.CodexInstaller
 
             // 沿用查询阶段选定的那个节点。之前这里写死主节点，
             // 结果主节点不可用时前面好不容易切到备用节点，到换直链这一步又切回去了。
-            string response = Post(_endpoint + "/secured", "GetExtendedUpdateInfo2",
+            string response = Post((pkg.SourceEndpoint ?? Fe3Url) + "/secured", "GetExtendedUpdateInfo2",
                 BuildExtendedInfoBody(pkg.UpdateId, pkg.RevisionNumber), cancel);
 
             string fallbackUrl = null;

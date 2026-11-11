@@ -41,6 +41,7 @@ New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
     (Join-Path $projectRoot 'ReleaseInstallerDownload.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Models.cs') `
     (Join-Path $projectRoot 'MsixUpdater\Util.cs') `
+    (Join-Path $projectRoot 'MsixUpdater\PackageCleanup.cs') `
     (Join-Path $projectRoot 'FirstRunGuideForm.cs') `
     (Join-Path $projectRoot 'OverlaySettings.cs') `
     (Join-Path $projectRoot 'OverlayMemoryRecovery.cs') `
@@ -68,6 +69,7 @@ New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
     (Join-Path $projectRoot 'tests\CodexContextSignalTests.cs') `
     (Join-Path $projectRoot 'tests\CodexThreadContextTests.cs') `
     (Join-Path $projectRoot 'tests\MemoryCacheTests.cs') `
+    (Join-Path $projectRoot 'tests\PackageCleanupTests.cs') `
     (Join-Path $projectRoot 'tests\OverlayMemoryRecoveryTests.cs') `
     (Join-Path $projectRoot 'tests\CodexTurnTimingTests.cs') `
     (Join-Path $projectRoot 'tests\CodexRolloutTailReaderTests.cs') `
@@ -92,3 +94,35 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) { throw 'Memory recovery test build failed' }
 & (Join-Path $outputDir 'MemoryRecoveryProcessTests.exe')
 if ($LASTEXITCODE -ne 0) { throw 'Memory recovery process tests failed' }
+
+# Exercise the built updater's batch scheduler and both actual WinForms views.
+& (Join-Path $projectRoot 'build.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Updater build failed' }
+& $compiler /nologo /target:exe /optimize+ /platform:anycpu `
+    "/out:$outputDir\BatchUpdaterTests.exe" (Join-Path $projectRoot 'tests\BatchUpdaterTests.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Batch updater test build failed' }
+& (Join-Path $outputDir 'BatchUpdaterTests.exe') (Join-Path $projectRoot 'bin\CodexUsageOverlay.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Batch updater tests failed' }
+& $compiler /nologo /target:exe /optimize+ /platform:anycpu /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
+    "/out:$outputDir\BatchUpdaterUiTests.exe" (Join-Path $projectRoot 'tests\BatchUpdaterUiTests.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Batch updater UI test build failed' }
+& (Join-Path $outputDir 'BatchUpdaterUiTests.exe') (Join-Path $projectRoot 'bin\CodexUsageOverlay.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Batch updater UI tests failed' }
+& $compiler /nologo /target:exe /optimize+ /platform:anycpu /reference:System.Windows.Forms.dll `
+    "/out:$outputDir\BatchSelectionPersistenceTests.exe" (Join-Path $projectRoot 'tests\BatchSelectionPersistenceTests.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Selection persistence test build failed' }
+$selectionFixture = Join-Path ([IO.Path]::GetTempPath()) ('codex-selection-' + [Guid]::NewGuid().ToString('N'))
+& (Join-Path $outputDir 'BatchSelectionPersistenceTests.exe') (Join-Path $projectRoot 'bin\CodexUsageOverlay.exe') $selectionFixture 'write'
+if ($LASTEXITCODE -ne 0) { throw 'Selection persistence write failed' }
+& (Join-Path $outputDir 'BatchSelectionPersistenceTests.exe') (Join-Path $projectRoot 'bin\CodexUsageOverlay.exe') $selectionFixture 'read'
+if ($LASTEXITCODE -ne 0) { throw 'Selection persistence restart failed' }
+& $compiler /nologo /target:exe /optimize+ /platform:anycpu `
+    "/out:$outputDir\ProductProxyRoutingTests.exe" (Join-Path $projectRoot 'tests\ProductProxyRoutingTests.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Proxy routing test build failed' }
+& (Join-Path $outputDir 'ProductProxyRoutingTests.exe') (Join-Path $projectRoot 'bin\CodexUsageOverlay.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Proxy routing tests failed' }
+& $compiler /nologo /target:exe /optimize+ /platform:anycpu /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
+    "/out:$outputDir\BitwardenDownloadUiTests.exe" (Join-Path $projectRoot 'tests\BitwardenDownloadUiTests.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Product identity and UI test build failed' }
+& (Join-Path $outputDir 'BitwardenDownloadUiTests.exe') (Join-Path $projectRoot 'bin\CodexUsageOverlay.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Product identity and UI tests failed' }

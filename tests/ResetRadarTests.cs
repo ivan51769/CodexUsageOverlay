@@ -27,6 +27,7 @@ internal static class ResetRadarTests
         Run("first-token average uses official samples with incremental bounded reads", CodexTurnTimingTests.Verify);
         Run("status and context reuse bounded incremental rollout reads", CodexRolloutTailReaderTests.Verify);
         Run("session cache eviction preserves current rollout segments and incremental reads", MemoryCacheTests.Verify);
+        Run("package cleanup respects ownership, changed files, opt-in and deferred installation", PackageCleanupTests.Verify);
         Run("context monitoring follows the last hour of activity including continuations", MemoryCacheTests.RecentActivity);
         Run("native-memory recovery waits for sustained pressure, idle input and cooldown", OverlayMemoryRecoveryTests.Verify);
         Run("completed reset is today", CompletedResetIsToday);
