@@ -7,6 +7,12 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn preview(theme: &str) -> Self {
+        Self::parse(&format!(
+            "Theme={theme}\nTitleBarFontSize=12\nFontName=Microsoft YaHei UI\nBottomCapsuleStyle=SmallRoundedRectangle"
+        ))
+    }
+
     pub fn read() -> Self {
         let Some((native, legacy)) = paths() else {
             return Self::default();
@@ -105,6 +111,7 @@ impl Settings {
 
     pub fn colors(&self) -> (u32, u32) {
         match self.string("Theme", "RainbowText") {
+            "DarkCard" => (0x282521, 0xf3f0ec),
             "NeonBlue" => (0x372918, 0xffe27a),
             "OrangeGradient" => (0x194166, 0xd6f4ff),
             "PinkGradient" => (0x442446, 0xecc9ff),

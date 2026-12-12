@@ -231,32 +231,89 @@ unsafe fn child(parent: HWND, class: &str, label: &str, id: usize) -> HWND {
 }
 
 pub fn details(owner: HWND, content: &str) {
+    show_details(
+        owner,
+        content,
+        "会话 Token 详情",
+        "缓存计入输入。缺失计时的轮次不计入首 Token 均值。",
+        360,
+    );
+}
+
+pub fn quota_details(owner: HWND, content: &str) {
+    show_details(
+        owner,
+        content,
+        "额度详情",
+        "额度显示为剩余量。时间为本机时间。",
+        520,
+    );
+}
+
+fn find_details(owner: HWND, title: &str) -> Option<HWND> {
     unsafe {
         let existing = FindWindowW(
             wide("CodexOverlayNativeAuxiliary").as_ptr(),
-            wide("会话 Token 详情").as_ptr(),
+            wide(title).as_ptr(),
         );
-        if !existing.is_null() && GetWindow(existing, GW_OWNER) == owner {
+        (!existing.is_null() && GetWindow(existing, GW_OWNER) == owner).then_some(existing)
+    }
+}
+
+fn show_details(owner: HWND, content: &str, title: &str, note: &str, width: i32) {
+    unsafe {
+        if let Some(existing) = find_details(owner, title) {
             fill_details(existing, content);
             SetForegroundWindow(existing);
             return;
         }
-        let Some(rect) = place(owner, 360, 225, 0) else {
+        let Some(rect) = (if cfg!(test) {
+            Some(RECT {
+                left: -32000,
+                top: -32000,
+                right: -32000 + width,
+                bottom: -31775,
+            })
+        } else {
+            place(owner, width, 225, 0)
+        }) else {
             return;
         };
-        let _ = detail_at(
+        let _ = details_at(
             owner,
             content,
+            (title, note),
             rect,
             GetDpiForWindow(owner).max(96) as i32,
-            true,
+            !cfg!(test),
         );
     }
 }
 
 pub fn detail_at(owner: HWND, content: &str, rect: RECT, dpi: i32, visible: bool) -> Option<HWND> {
+    details_at(
+        owner,
+        content,
+        (
+            "会话 Token 详情",
+            "缓存计入输入。缺失计时的轮次不计入首 Token 均值。",
+        ),
+        rect,
+        dpi,
+        visible,
+    )
+}
+
+fn details_at(
+    owner: HWND,
+    content: &str,
+    (title, note): (&str, &str),
+    rect: RECT,
+    dpi: i32,
+    visible: bool,
+) -> Option<HWND> {
     unsafe {
-        let window = create(owner, "会话 Token 详情", "", 0, true);
+        let window = create(owner, title, "", 0, true);
         if window.is_null() {
             return None;
         }
@@ -290,12 +347,7 @@ pub fn detail_at(owner: HWND, content: &str, rect: RECT, dpi: i32, visible: bool
                 SWP_NOZORDER,
             );
         }
-        let note = child(
-            window,
-            "STATIC",
-            "缓存计入输入。缺失计时的轮次不计入首 Token 均值。",
-            20,
-        );
+        let note = child(window, "STATIC", note, 20);
         SetWindowPos(
             note,
             null_mut(),
@@ -320,6 +372,14 @@ pub fn detail_at(owner: HWND, content: &str, rect: RECT, dpi: i32, visible: bool
             },
         );
         Some(window)
+    }
+}
+
+pub fn update_quota_details(owner: HWND, caption: &str) {
+    if let Some(window) = find_details(owner, "额度详情") {
+        unsafe {
+            fill_details(window, &crate::bar::details(caption));
+        }
     }
 }
 

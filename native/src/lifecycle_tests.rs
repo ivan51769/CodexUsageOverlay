@@ -130,6 +130,14 @@ fn fixture_usage() -> Result<usage::Usage, &'static str> {
     Err("fixture timed out")
 }
 
+fn fixture_recovery() -> Result<usage::Usage, &'static str> {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        panic!("simulated refresh failure");
+    }
+    Ok(usage::preview_usage())
+}
+
 #[test]
 fn fixture_process() {
     let Ok(role) = env::var("OVERLAY_TEST_ROLE") else {
@@ -139,7 +147,7 @@ fn fixture_process() {
     match role.as_str() {
         "host" => show_host_windows(root),
         "idle" => thread::sleep(Duration::from_secs(30)),
-        "overlay" => {
+        "overlay" | "recovery" => {
             let pid = env::var("OVERLAY_TEST_PID").unwrap().parse().unwrap();
             let mutex = format!(
                 "Local\\CodexOverlayFixture-{}",
@@ -156,11 +164,25 @@ fn fixture_process() {
                     .ok()
                     .map(|hwnd| hwnd as HWND)
             };
+            let started = Instant::now();
+            let refreshed = std::cell::Cell::new(false);
             run_with(
                 &mutex,
                 || desktop::Desktop::fixture(pid),
-                |desktop| selected().and_then(|window| desktop.visible_window(window)),
-                fixture_usage,
+                |desktop| {
+                    if role == "recovery"
+                        && started.elapsed() >= Duration::from_secs(3)
+                        && !refreshed.replace(true)
+                    {
+                        REFRESH.set(true);
+                    }
+                    selected().and_then(|window| desktop.visible_window(window))
+                },
+                if role == "recovery" {
+                    fixture_recovery
+                } else {
+                    fixture_usage
+                },
                 0,
                 "fixture",
             )
@@ -168,6 +190,42 @@ fn fixture_process() {
         }
         _ => panic!("unexpected fixture role"),
     }
+}
+
+#[test]
+fn refresh_recovers_after_the_usage_worker_panics() {
+    let root = env::temp_dir().join(format!("codex-recover-{}", std::process::id()));
+    let session = root.join("host");
+    fs::create_dir_all(&session).unwrap();
+    let mut host = Fixture(command("host", &session).spawn().unwrap());
+    let hwnd = wait_for(|| {
+        fs::read_to_string(session.join("windows"))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse::<usize>()
+            .ok()
+    });
+    fs::write(session.join("selected"), hwnd.to_string()).unwrap();
+    let mut launch = command("recovery", &session);
+    launch.env("OVERLAY_TEST_PID", host.0.id().to_string());
+    let mut assistant = Fixture(launch.spawn().unwrap());
+    let window = wait_for(|| {
+        windows(assistant.0.id(), "CodexUsageOverlayNative")
+            .into_iter()
+            .next()
+    });
+    let label = || {
+        let mut data = [0u16; 512];
+        let len = unsafe { GetWindowTextW(window, data.as_mut_ptr(), data.len() as i32) };
+        String::from_utf16_lossy(&data[..len.max(0) as usize])
+    };
+    wait_for(|| label().contains("用量读取中断").then_some(()));
+    wait_for(|| label().contains("PRO 200").then_some(()));
+    fs::write(session.join("quit"), b"").unwrap();
+    assert!(wait_for(|| host.0.try_wait().unwrap()).success());
+    assert!(wait_for(|| assistant.0.try_wait().unwrap()).success());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

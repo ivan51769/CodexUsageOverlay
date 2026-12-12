@@ -472,7 +472,7 @@ pub fn read(hwnd: usize) -> Option<Surface> {
         .stdout(Stdio::piped())
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    let (mut child, _job) =
+    let (mut child, job) =
         crate::usage::spawn_limited(&mut command, Some(96 * 1024 * 1024)).ok()?;
     let stdout = child.stdout.take()?;
     let reader = thread::spawn(move || {
@@ -495,17 +495,22 @@ pub fn read(hwnd: usize) -> Option<Surface> {
         }
         thread::sleep(Duration::from_millis(30));
     };
+    // A descendant can inherit stdout even after the UIA worker itself exits.
+    // Close the job before waiting for EOF so a stray pipe cannot block refresh.
+    drop(job);
     let bytes = reader.join().ok()??;
     state.then(|| serde_json::from_slice(&bytes).ok()).flatten()
 }
 
 #[derive(Default)]
 pub struct Tracker {
-    window: Option<(usize, Rect, u32)>,
-    refreshed: Option<Instant>,
-    request: Option<std::sync::mpsc::Receiver<Option<Surface>>>,
+    window: Option<Target>,
+    due: Option<Instant>,
+    request: Option<(Target, std::sync::mpsc::Receiver<Option<Surface>>)>,
     value: Option<Surface>,
 }
+
+type Target = (usize, Rect, u32);
 
 impl Tracker {
     pub fn refresh(&mut self, window: Option<RawWindow>, enabled: bool) -> Option<&Surface> {
@@ -524,31 +529,60 @@ impl Tracker {
         });
         if window != self.window {
             self.window = window;
-            self.refreshed = None;
-            self.request = None;
+            self.due = None;
             self.value = None;
         }
-        let (window, _, _) = window?;
-        if let Some(request) = &self.request
-            && let Ok(value) = request.try_recv()
-        {
-            self.value = value;
-            self.request = None;
+        if let Some((target, receiver)) = &self.request {
+            let finished = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = finished {
+                if Some(*target) == self.window {
+                    self.due = Some(
+                        Instant::now() + Duration::from_secs(if result.is_some() { 2 } else { 8 }),
+                    );
+                    self.value = result;
+                }
+                self.request = None;
+            }
         }
-        if self.request.is_none()
-            && self
-                .refreshed
-                .is_none_or(|time| time.elapsed() >= Duration::from_secs(2))
-        {
+        let target = window?;
+        if self.request.is_none() && self.due.is_none_or(|time| Instant::now() >= time) {
             let (sender, result) = std::sync::mpsc::channel();
-            self.refreshed = Some(Instant::now());
-            self.request = Some(result);
+            self.request = Some((target, result));
             thread::spawn(move || {
-                let _ = sender.send(read(window));
+                let _ = sender.send(read(target.0));
             });
         }
         self.value.as_ref()
     }
+}
+
+#[test]
+fn hidden_window_does_not_abandon_a_busy_uia_worker() {
+    let target = (
+        1,
+        Rect {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 150,
+        },
+        96,
+    );
+    let (sender, result) = std::sync::mpsc::channel();
+    let mut tracker = Tracker {
+        window: Some(target),
+        request: Some((target, result)),
+        ..Tracker::default()
+    };
+    assert!(tracker.refresh(None, false).is_none());
+    assert!(tracker.request.is_some());
+    drop(sender);
+    assert!(tracker.refresh(None, false).is_none());
+    assert!(tracker.request.is_none());
 }
 
 pub fn anchor(

@@ -21,6 +21,58 @@ pub fn render(path: OsString, dpi: u32) -> io::Result<()> {
     result
 }
 
+pub fn render_quota(
+    path: OsString,
+    dpi: u32,
+    logical_width: i32,
+    mode: &str,
+    theme: &str,
+) -> io::Result<()> {
+    if ![96, 120, 192].contains(&dpi)
+        || !(300..=960).contains(&logical_width)
+        || !["LightCard", "DarkCard"].contains(&theme)
+    {
+        return Err(io::Error::other("无效的额度预览选项"));
+    }
+    let width = logical_width * dpi as i32 / 96;
+    let height = 28 * dpi as i32 / 96;
+    let now = chrono::DateTime::parse_from_rfc3339("2026-08-24T09:36:00+08:00").unwrap();
+    let mut sample = usage::preview_usage();
+    let caption = match mode {
+        "missing" => "正在读取 Codex 用量…".to_owned(),
+        "low" | "long" => {
+            sample.plan = "plus".into();
+            sample.five_hours = Some(usage::Window {
+                remaining: 8.0,
+                resets_at: Some(now.timestamp() as u64 + 3600),
+            });
+            if mode == "long" {
+                sample.tokens = Some(u64::MAX);
+                sample.credits = Some(u64::MAX);
+            }
+            bar::caption(
+                &bar::format_usage(&sample, now),
+                Some("今日已重置"),
+                None,
+                false,
+            )
+        }
+        "normal" => preview_caption(),
+        _ => return Err(io::Error::other("无效的额度预览数据")),
+    };
+    let window = fixture_window(width, height)?;
+    unsafe {
+        SetWindowTextW(window, wide(caption).as_ptr());
+    }
+    let prior = SETTINGS.with(|slot| slot.replace(settings::Settings::preview(theme)));
+    let result = bitmap(path, width, height, |dc| render_client(window, dc, dpi));
+    SETTINGS.with(|slot| slot.replace(prior));
+    unsafe {
+        DestroyWindow(window);
+    }
+    result
+}
+
 pub fn fixture_window(width: i32, height: i32) -> io::Result<HWND> {
     let window = create_window()?;
     unsafe {

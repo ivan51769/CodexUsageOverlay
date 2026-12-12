@@ -17,6 +17,8 @@ mod radar;
 mod ranges;
 mod self_update;
 mod settings;
+#[cfg(test)]
+mod soak_tests;
 mod store;
 mod surface;
 mod switch_plan;
@@ -317,6 +319,24 @@ fn main() {
                 }
                 return;
             }
+            Some("--render-quota-preview") => {
+                let args = std::env::args().skip(3).collect::<Vec<_>>();
+                let [dpi, width, mode, theme] = args.as_slice() else {
+                    std::process::exit(2);
+                };
+                if preview::render_quota(
+                    path,
+                    dpi.parse().unwrap_or(0),
+                    width.parse().unwrap_or(0),
+                    mode,
+                    theme,
+                )
+                .is_err()
+                {
+                    std::process::exit(1);
+                }
+                return;
+            }
             Some("--probe-products") => {
                 std::fs::write(path, products::report()).expect("write package probe");
                 return;
@@ -456,6 +476,7 @@ fn run_with(
     let mut notices = notice::Notice::new(window);
     let mut previous_geometry = None;
     let mut visible = None;
+    let mut last_focused_host = None;
     let mut usage_label = "正在读取 Codex 用量…".to_owned();
     let mut last_good = None;
     let mut stale = false;
@@ -496,7 +517,9 @@ fn run_with(
             busy = true;
             let tx = tx.clone();
             thread::spawn(move || {
-                let _ = tx.send(read_usage());
+                let result =
+                    std::panic::catch_unwind(read_usage).unwrap_or(Err("用量读取中断，可重新刷新"));
+                let _ = tx.send(result);
             });
         }
         if let Ok(result) = rx.try_recv() {
@@ -521,7 +544,14 @@ fn run_with(
             };
             next_refresh = Instant::now() + Duration::from_secs(interval);
         }
-        let foreground_window = foreground(&host);
+        let foreground_window = foreground(&host).or_else(|| {
+            if owned_foreground(window) {
+                last_focused_host.and_then(|last| host.visible_window(last))
+            } else {
+                None
+            }
+        });
+        last_focused_host = foreground_window;
         let (context_enabled, position, stage, two_rows) = SETTINGS.with(|config| {
             let config = config.borrow();
             (
@@ -651,6 +681,7 @@ fn run_with(
                 SetWindowTextW(window, text.as_ptr());
                 InvalidateRect(window, null(), 1);
             }
+            panels::update_quota_details(window, &caption);
             painted_caption = caption;
         }
         let geometry = foreground_window.and_then(|window| {
@@ -788,6 +819,48 @@ fn window_title(window: HWND) -> Option<String> {
     context::canonical_title(&title).map(str::to_owned)
 }
 
+fn owned_foreground(owner: HWND) -> bool {
+    unsafe { owned_window(GetForegroundWindow(), owner) }
+}
+
+unsafe fn owned_window(mut window: HWND, owner: HWND) -> bool {
+    for _ in 0..8 {
+        if window.is_null() {
+            return false;
+        }
+        if window == owner {
+            return true;
+        }
+        window = unsafe { GetWindow(window, GW_OWNER) };
+    }
+    false
+}
+
+#[test]
+fn only_an_owned_panel_keeps_the_assistant_foreground_scope() {
+    let owner = preview::fixture_window(720, 28).unwrap();
+    let unrelated = preview::fixture_window(720, 28).unwrap();
+    let panel = panels::detail_at(
+        owner,
+        "测试",
+        RECT {
+            left: -32000,
+            top: -32000,
+            right: -31640,
+            bottom: -31775,
+        },
+        96,
+        false,
+    )
+    .unwrap();
+    unsafe {
+        assert!(owned_window(panel, owner));
+        assert!(!owned_window(unrelated, owner));
+        DestroyWindow(unrelated);
+        DestroyWindow(owner);
+    }
+}
+
 fn overlay_geometry(host: HWND) -> Option<(i32, i32, i32, i32)> {
     unsafe {
         let mut rect: RECT = std::mem::zeroed();
@@ -913,6 +986,16 @@ fn render_client(window: HWND, dc: HDC, dpi: u32) {
 
 fn activate(window: HWND, action: bar::Action) {
     match action {
+        bar::Action::Details => {
+            let mut buf = [0u16; 2048];
+            let len = unsafe {
+                GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize
+            };
+            panels::quota_details(
+                window,
+                &bar::details(&String::from_utf16_lossy(&buf[..len])),
+            );
+        }
         bar::Action::Refresh => {
             REFRESH.set(true);
             RADAR_REFRESH.set(true);
@@ -1137,14 +1220,15 @@ fn draw_segments(
     }
 }
 
-const THEMES: [(&str, &str); 7] = [
-    ("RainbowText", "彩色文字"),
+const THEMES: [(&str, &str); 8] = [
+    ("RainbowText", "中性文字"),
     ("NeonBlue", "霓虹蓝"),
     ("FrostedGlass", "磨砂"),
     ("OrangeGradient", "橙色"),
     ("PinkGradient", "粉色"),
     ("LightCard", "浅色"),
     ("Custom", "自定义色"),
+    ("DarkCard", "深色卡片"),
 ];
 
 fn show_settings(owner: HWND) {
@@ -1280,7 +1364,7 @@ unsafe extern "system" fn settings_proc(window: HWND, msg: u32, wp: WPARAM, lp: 
         SETTINGS.with(|settings| {
             let mut settings = settings.borrow_mut();
             match id {
-                100..=106 => settings.set("Theme", THEMES[id - 100].0),
+                100..=107 => settings.set("Theme", THEMES[id - 100].0),
                 200 | 201 => {
                     let size = (settings.font_size() + if id == 200 { -0.5 } else { 0.5 })
                         .clamp(6.0, 18.0);
