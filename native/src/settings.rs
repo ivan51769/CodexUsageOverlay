@@ -4,20 +4,24 @@ use std::{collections::BTreeMap, env, fs, io, path::PathBuf};
 pub struct Settings {
     values: BTreeMap<String, String>,
     from_file: bool,
+    destination: Option<PathBuf>,
 }
 
 impl Settings {
     pub fn preview(theme: &str) -> Self {
         Self::parse(&format!(
-            "Theme={theme}\nTitleBarFontSize=12\nFontName=Microsoft YaHei UI\nBottomCapsuleStyle=SmallRoundedRectangle"
+            "Theme={theme}\nTitleBarFontSize=12\nFontName=Microsoft YaHei UI\nBottomCapsuleStyle=Rounded"
         ))
     }
 
     pub fn read() -> Self {
+        if env::args_os().nth(1).is_some_and(|a| a.to_string_lossy().starts_with("--render-")) {
+            return Self::preview(crate::glass::THEME);
+        }
         let Some((native, legacy)) = paths() else {
             return Self::default();
         };
-        fs::read_to_string(native)
+        let mut settings = fs::read_to_string(&native)
             .or_else(|err| {
                 if err.kind() == io::ErrorKind::NotFound {
                     fs::read_to_string(legacy)
@@ -25,7 +29,9 @@ impl Settings {
                     Err(err)
                 }
             })
-            .map_or_else(|_| Self::default(), |text| Self::parse(&text))
+            .map_or_else(|_| Self::default(), |text| Self::parse(&text));
+        settings.destination = Some(native);
+        settings
     }
 
     fn parse(text: &str) -> Self {
@@ -41,6 +47,7 @@ impl Settings {
         Self {
             values,
             from_file: true,
+            destination: None,
         }
     }
 
@@ -77,7 +84,7 @@ impl Settings {
     }
 
     pub fn transparent_background(&self) -> Option<u32> {
-        (self.string("BottomCapsuleStyle", "SmallRoundedRectangle") == "TextOnly").then(|| {
+        (self.string("BottomCapsuleStyle", "Rounded") == "TextOnly").then(|| {
             if self.string("Theme", "RainbowText") == "RainbowText" {
                 0xf8f5f2
             } else {
@@ -110,6 +117,10 @@ impl Settings {
     }
 
     pub fn colors(&self) -> (u32, u32) {
+        if let Some(glass) = crate::glass::Material::current(self.string("Theme", "RainbowText")) {
+            let (base, _, ink, _, _) = glass.palette();
+            return (base, ink);
+        }
         match self.string("Theme", "RainbowText") {
             "DarkCard" => (0x282521, 0xf3f0ec),
             "NeonBlue" => (0x372918, 0xffe27a),
@@ -141,7 +152,9 @@ impl Settings {
     }
 
     fn save(&mut self) -> io::Result<()> {
-        let (path, _) = paths().ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?;
+        // Only read() can grant a writable destination. Preview and parsed fixtures
+        // never resolve LOCALAPPDATA during mutation, even on a worker thread.
+        let Some(path) = &self.destination else { return Ok(()) };
         let directory = path.parent().unwrap();
         fs::create_dir_all(directory)?;
         if !self.values.contains_key("OnboardingCompleted") {
@@ -166,6 +179,14 @@ impl Settings {
 
 fn paths() -> Option<(PathBuf, PathBuf)> {
     let root = PathBuf::from(env::var_os("LOCALAPPDATA")?);
+    #[cfg(test)]
+    if !(root.parent() == Some(env::temp_dir().as_path())
+        && root.file_name()?.to_str()?.starts_with("codex-glass-test-")
+        && env::var_os("OVERLAY_GLASS_SETTINGS_FIXTURE").is_some())
+        && !root.ends_with("owned-glass-settings")
+    {
+        return None;
+    }
     Some((
         root.join("CodexUsageOverlayNative/settings.ini"),
         root.join("Programs/Codex Usage Overlay/settings.ini"),
@@ -181,4 +202,13 @@ fn existing_settings_preserve_bom_old_fonts_and_invalid_values() {
     assert_eq!(settings.font_size(), 12.0);
     assert!(settings.flag("ContextStripEnabled", false));
     assert_eq!(settings.string("Future", ""), "value");
+}
+
+#[test]
+fn preview_changes_are_memory_only() {
+    let mut cfg = Settings::preview("LiquidGlass");
+    cfg.set("GlassMode", "Crystal");
+    assert_eq!(cfg.string("GlassMode", ""), "Crystal");
+    assert!(cfg.destination.is_none());
+    assert_ne!(Settings::read().string("GlassMode", ""), "Crystal");
 }

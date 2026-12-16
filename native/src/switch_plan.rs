@@ -349,7 +349,9 @@ fn assistant_window(
 
 fn stop_native(target: &Path) -> io::Result<()> {
     if let Some((window, process)) = assistant_window(target)?
-        && (unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0
+        && (unsafe { PostMessageW(window, if GetPropW(window, crate::wide("CodexUsageOverlay.Resident").as_ptr()).is_null() {
+                WM_CLOSE
+            } else { crate::WM_EXIT_APP }, 0, 0) } == 0
             || unsafe { WaitForSingleObject(process.0, 8000) } != WAIT_OBJECT_0)
     {
         return Err(io::Error::other("Rust 助手未正常退出"));

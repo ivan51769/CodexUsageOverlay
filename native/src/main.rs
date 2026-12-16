@@ -1,10 +1,17 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod analytics;
+mod backdrop;
 mod bar;
+mod brand_icon;
 mod context;
 mod desktop;
+mod glass;
+mod glass_layer;
+mod glass_ui;
 mod http;
+mod hub_panel;
+mod lens;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -17,6 +24,7 @@ mod radar;
 mod ranges;
 mod self_update;
 mod settings;
+mod settings_panel;
 #[cfg(test)]
 mod soak_tests;
 mod store;
@@ -24,6 +32,7 @@ mod surface;
 mod switch_plan;
 mod task;
 mod timing;
+mod tray;
 mod update;
 mod updater_panel;
 mod usage;
@@ -45,7 +54,12 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
     },
-    UI::{HiDpi::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::*,
+        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::*,
+    },
 };
 
 thread_local! {
@@ -54,6 +68,9 @@ thread_local! {
     static RADAR_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ANALYSIS: RefCell<Option<AnalysisRequest>> = const { RefCell::new(None) };
     static QUIT_REASON: std::cell::Cell<&'static str> = const { std::cell::Cell::new("message-quit") };
+    static HOVER: std::cell::Cell<Option<bar::Action>> = const { std::cell::Cell::new(None) };
+    static HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRACKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct AnalysisRequest {
@@ -92,6 +109,39 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
+/// 跨进程单实例 IPC：唤醒已运行主实例中的三合一液态玻璃控制中心并切换标签页。
+pub(crate) const WM_EXIT_APP: u32 = WM_APP + 90;
+pub(crate) const WM_OPEN_HUB: u32 = WM_APP + 88;
+
+fn wake_existing_hub(tab: hub_panel::Tab) -> bool {
+    unsafe {
+        let class = wide("CodexUsageOverlayNative");
+        let mut hwnd = null_mut();
+        loop {
+            hwnd = FindWindowExW(null_mut(), hwnd, class.as_ptr(), null());
+            if hwnd.is_null() { break; }
+            if !GetPropW(hwnd, wide("CodexUsageOverlay.Resident").as_ptr()).is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != 0 { AllowSetForegroundWindow(pid); }
+                return PostMessageW(hwnd, WM_OPEN_HUB, tab as usize, 0) != 0;
+            }
+        }
+        false
+    }
+}
+
+fn requested_tab() -> Option<hub_panel::Tab> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--open-settings") => Some(hub_panel::Tab::Settings),
+        Some("--open-downloads") => Some(hub_panel::Tab::Downloads),
+        Some("--open-hub") => Some(hub_panel::Tab::from_usize(
+            std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(0)
+        )),
+        _ => None,
+    }
+}
+
 fn main() {
     let mut event_host = None;
     let mut origin = "standalone";
@@ -104,8 +154,55 @@ fn main() {
             Err(()) => std::process::exit(2),
         }
     }
+    if let Some(tab) = requested_tab()
+        && wake_existing_hub(tab)
+    {
+        return;
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a.to_string_lossy().starts_with("--render-")) {
+        let Some(path) = std::env::args_os().nth(2) else { std::process::exit(2) };
+        if std::path::Path::new(&path).file_name().is_none_or(|name| {
+            name.to_string_lossy().trim_end_matches([' ', '.']).eq_ignore_ascii_case("settings.ini")
+        }) {
+            std::process::exit(2);
+        }
+    }
     if let Some(path) = std::env::args_os().nth(2) {
         match std::env::args().nth(1).as_deref() {
+            Some("--render-bar-style") => {
+                let dpi = std::env::args()
+                    .nth(3)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(120);
+                let style = std::env::args()
+                    .nth(4)
+                    .unwrap_or_else(|| "Rounded".to_owned());
+                let dark = std::env::args().nth(5).as_deref() == Some("dark");
+                let liquid_glass = std::env::args().nth(6).as_deref() != Some("classic");
+                if preview::render_bar_style(path, dpi, &style, dark, liquid_glass).is_err() {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Some("--render-hub") => {
+                let tab = std::env::args()
+                    .nth(3)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map_or(hub_panel::Tab::Usage, hub_panel::Tab::from_usize);
+                let dpi = std::env::args()
+                    .nth(4)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(96);
+                let force_dark = match std::env::args().nth(5).as_deref() {
+                    Some("dark") => Some(true),
+                    Some("light") => Some(false),
+                    _ => None,
+                };
+                if preview::render_hub(path, tab, dpi, force_dark).is_err() {
+                    std::process::exit(1);
+                }
+                return;
+            }
             Some(mode @ ("--render-updater" | "--render-updater-125" | "--render-updater-200")) => {
                 let dpi = match mode {
                     "--render-updater-125" => 120,
@@ -113,6 +210,19 @@ fn main() {
                     _ => 96,
                 };
                 if preview::render_updater(path, dpi).is_err() {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Some(
+                mode @ ("--render-settings" | "--render-settings-125" | "--render-settings-200"),
+            ) => {
+                let dpi = match mode {
+                    "--render-settings-125" => 120,
+                    "--render-settings-200" => 192,
+                    _ => 96,
+                };
+                if preview::render_settings(path, dpi).is_err() {
                     std::process::exit(1);
                 }
                 return;
@@ -193,7 +303,7 @@ fn main() {
                 let selection = update::parse_selection(
                     &std::env::args()
                         .nth(3)
-                        .unwrap_or_else(|| "0,1,2,3".to_owned()),
+                        .unwrap_or_else(|| "0,1,2,3,4".to_owned()),
                 );
                 let download = std::env::args().nth(1).as_deref() == Some("--download-updates");
                 let destination = if download {
@@ -456,24 +566,45 @@ fn run_with(
     let mutex = OwnedHandle::new(handle).ok_or_else(io::Error::last_os_error)?;
     let _lease = match unsafe { WaitForSingleObject(mutex.0, lock_timeout_ms) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => MutexLease(mutex),
-        WAIT_TIMEOUT => return Ok(()),
+        WAIT_TIMEOUT => {
+            // 用户重复双击主入口时直接唤醒已运行主实例中的三合一控制中心，绝不另起第二进程。
+            if !cfg!(test) && origin == "standalone" {
+                let tab = requested_tab().unwrap_or(hub_panel::Tab::Usage);
+                for _ in 0..20 {
+                    if wake_existing_hub(tab) { break; }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+            return Ok(());
+        }
         _ => return Err(io::Error::last_os_error()),
     };
 
+    let resident_tray = !cfg!(test) && origin == "standalone";
     let start_deadline = Instant::now() + Duration::from_secs(25);
-    let mut host = loop {
-        if let Some(host) = find_host() {
-            break host;
+    let mut host = if resident_tray {
+        find_host()
+    } else {
+        loop {
+            if let Some(found) = find_host() {
+                break Some(found);
+            }
+            if Instant::now() >= start_deadline {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(250));
         }
-        if Instant::now() >= start_deadline {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
     };
+    let _backdrop_runtime = backdrop::Runtime::enter();
     let window = create_window()?;
-    let log = lifecycle::Log::new(host.pid, origin);
+    let mut tray = tray::TrayIcon::register(window);
+    if let Some(tab) = requested_tab() {
+        hub_panel::open(window, tab);
+    }
+    let log = lifecycle::Log::new(host.as_ref().map_or(0, |h| h.pid), origin);
     log.event("attached");
     let mut notices = notice::Notice::new(window);
+    let mut watch = backdrop::HostWatch::new(0);
     let mut previous_geometry = None;
     let mut visible = None;
     let mut last_focused_host = None;
@@ -504,14 +635,16 @@ fn run_with(
     let mut context_panel = panels::Panel::default();
     let mut forecast = panels::Panel::default();
     let mut guide_seen = false;
-    let mut opacity = None;
     loop {
-        if !host.alive() {
+        tray.poll();
+        if host.as_ref().is_some_and(|h| !h.alive()) {
             log.event("host-exit");
-            let Some(replacement) = find_host() else {
+            host = find_host();
+            if host.is_none() && !resident_tray {
                 break;
-            };
-            host = replacement;
+            }
+        } else if host.is_none() {
+            host = find_host();
         }
         if !busy && (REFRESH.take() || Instant::now() >= next_refresh) {
             busy = true;
@@ -533,7 +666,8 @@ fn run_with(
                 Ok(data) => {
                     notices.credit(&data);
                     stale = false;
-                    let label = bar::format_usage(&data, chrono::Local::now());
+                    let now_cst = chrono::Utc::now().with_timezone(&glass_ui::cst_offset());
+                let label = bar::format_usage(&data, now_cst);
                     last_good = Some(label.clone());
                     label
                 }
@@ -544,11 +678,22 @@ fn run_with(
             };
             next_refresh = Instant::now() + Duration::from_secs(interval);
         }
-        let foreground_window = foreground(&host).or_else(|| {
-            if owned_foreground(window) {
-                last_focused_host.and_then(|last| host.visible_window(last))
-            } else {
+        watch.follow(host.as_ref().map_or(0, |h| h.pid));
+        let active_foreground = host.as_ref().and_then(|h| {
+            foreground(h).or_else(|| {
+                if owned_foreground(window) {
+                    last_focused_host.and_then(|last| h.visible_window(last))
+                } else {
+                    None
+                }
+            })
+        });
+        let host_is_foreground = active_foreground.is_some_and(|w| unsafe { GetForegroundWindow() } == w);
+        let foreground_window = active_foreground.or_else(|| {
+            if cfg!(test) {
                 None
+            } else {
+                host.as_ref().and_then(desktop::Desktop::visible_main_window)
             }
         });
         last_focused_host = foreground_window;
@@ -675,18 +820,38 @@ fn run_with(
         } else {
             top
         };
-        if caption != painted_caption {
+        let caption_changed = caption != painted_caption;
+        if caption_changed {
             let text = wide(&caption);
             unsafe {
                 SetWindowTextW(window, text.as_ptr());
                 InvalidateRect(window, null(), 1);
             }
             panels::update_quota_details(window, &caption);
+            hub_panel::sync_caption(&caption);
             painted_caption = caption;
         }
-        let geometry = foreground_window.and_then(|window| {
+        let geometry = foreground_window.filter(|_| !HIDDEN.get()).and_then(|window| {
             surface::anchor(window, surface, &position, painted_caption.contains('\n'))
         });
+        let mode = SETTINGS.with(|settings| {
+            let settings = settings.borrow();
+            let theme_key = settings.string("Theme", "RainbowText");
+            if theme_key == "RainbowText" {
+                return glass_layer::Mode::Alpha(settings.opacity());
+            }
+            match glass::Material::current(theme_key) {
+                Some(material) if !material.high_contrast => {
+                    glass_layer::Mode::Alpha(if material.transparent { settings.opacity() } else { 100 })
+                }
+                Some(_) => glass_layer::Mode::Uniform(100, None),
+                None => glass_layer::Mode::Uniform(
+                    settings.opacity(),
+                    settings.transparent_background(),
+                ),
+            }
+        });
+        let mode_changed = glass_layer::configure(window, mode);
         if visible != Some(geometry.is_some()) {
             visible = Some(geometry.is_some());
             log.event(if geometry.is_some() {
@@ -695,43 +860,50 @@ fn run_with(
                 "hidden"
             });
         }
-        if geometry != previous_geometry {
+        let geometry_changed = geometry != previous_geometry;
+        if geometry_changed {
             unsafe {
                 if let Some((x, y, width, height)) = geometry {
                     SetWindowPos(
                         window,
-                        HWND_TOPMOST,
+                        null_mut(),
                         x,
                         y,
                         width,
                         height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 } else {
+                    backdrop::stop(window);
                     ShowWindow(window, SW_HIDE);
                 }
             }
             previous_geometry = geometry;
         }
-        let current_opacity = SETTINGS.with(|settings| {
-            let settings = settings.borrow();
-            (settings.opacity(), settings.transparent_background())
-        });
-        if opacity != Some(current_opacity) {
+        if let (Some(target_host), Some(_)) = (foreground_window, geometry) {
+            sync_overlay_zorder(window, target_host, host_is_foreground);
+        }
+        if mode_changed && geometry.is_some() {
             unsafe {
-                SetLayeredWindowAttributes(
-                    window,
-                    current_opacity.1.unwrap_or(0),
-                    (u16::from(current_opacity.0) * 255 / 100) as u8,
-                    LWA_ALPHA
-                        | if current_opacity.1.is_some() {
-                            LWA_COLORKEY
-                        } else {
-                            0
-                        },
-                );
+                InvalidateRect(window, null(), 0);
             }
-            opacity = Some(current_opacity);
+        }
+        let live = host_is_foreground
+            && matches!(mode, glass_layer::Mode::Alpha(_))
+            && glass_layer::available()
+            && glass::current().is_some_and(|m| m.transparent)
+            && SETTINGS.with(|s| s.borrow().flag("RealtimeGlass", true));
+        backdrop::sync(
+            window,
+            host.as_ref().map_or(0, |h| h.pid),
+            foreground_window.filter(|_| geometry.is_some() && host_is_foreground),
+            live,
+        );
+        if geometry.is_some()
+            && matches!(mode, glass_layer::Mode::Alpha(_))
+            && (mode_changed || geometry_changed || caption_changed)
+        {
+            backdrop::redraw(window);
         }
         let radar_content = radar_label
             .as_ref()
@@ -793,18 +965,41 @@ fn run_with(
             }
         });
         updater_panel::poll();
-        unsafe {
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_QUIT {
-                    log.event(QUIT_REASON.get());
-                    return Ok(());
+        hub_panel::poll();
+        let next_tick = Instant::now() + Duration::from_millis(if hub_panel::transferring() { 40 } else { 125 });
+        loop {
+            unsafe {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        backdrop::stop(window);
+                        log.event(QUIT_REASON.get());
+                        drop(tray);
+                        drop(notices);
+                        if IsWindow(window) != 0 { DestroyWindow(window); }
+                        return Ok(());
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            }
+            let remaining = next_tick.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || backdrop::take_moved() {
+                break;
+            }
+            // Keep data/UIA work on its original cadence. Only a new frame,
+            // foreground change or UI input wakes the pump between ticks.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    null(),
+                    remaining.as_millis().max(1) as u32,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
             }
         }
-        thread::sleep(Duration::from_millis(125));
     }
+    drop(tray);
     drop(notices);
     unsafe {
         DestroyWindow(window);
@@ -894,6 +1089,91 @@ fn overlay_geometry(host: HWND) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 精确维护悬浮条与 Codex 宿主窗口的 Z-order 关系：
+/// - 宿主（或本程序所属弹窗）在前台时：保持 `WS_EX_TOPMOST` 置顶，确保点击 Codex 内部输入/滚动绝不掉到后面；
+/// - 宿主可见但在后台时：降回普通 Z 层并紧贴在 Codex 窗口正上方 1 层（`zOverlay < zCodex`），绝不遮挡其他前景应用。
+fn sync_overlay_zorder(overlay: HWND, host_window: HWND, host_is_foreground: bool) {
+    unsafe {
+        let is_topmost = (GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_TOPMOST as isize) != 0;
+        let is_visible = IsWindowVisible(overlay) != 0;
+        if host_is_foreground {
+            if !is_topmost || !is_visible || GetWindow(host_window, GW_HWNDPREV).is_null() {
+                SetWindowPos(
+                    overlay,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            return;
+        }
+        // 宿主不在前台但可见：先卸掉 TOPMOST，再精确插到 host_window 正上方紧邻 1 层
+        if is_topmost {
+            SetWindowPos(
+                overlay,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        if is_visible && GetWindow(host_window, GW_HWNDPREV) == overlay {
+            return;
+        }
+        let mut above = GetWindow(host_window, GW_HWNDPREV);
+        while !above.is_null() && above == overlay {
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        let insert_after = if above.is_null()
+            || (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST as isize) != 0
+        {
+            HWND_TOP
+        } else {
+            above
+        };
+        SetWindowPos(
+            overlay,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+#[test]
+fn overlay_zorder_stays_above_host_in_foreground_and_background() {
+    let host = preview::fixture_window(600, 300).unwrap();
+    let overlay = preview::fixture_window(420, 28).unwrap();
+    unsafe {
+        // 模拟宿主为普通窗口且在前台：悬浮条应置顶（WS_EX_TOPMOST）
+        SetWindowPos(host, HWND_NOTOPMOST, -32000, -32000, 600, 300, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        sync_overlay_zorder(overlay, host, true);
+        let ex_fg = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+        assert_ne!(ex_fg & WS_EX_TOPMOST as isize, 0, "前景态应保持 WS_EX_TOPMOST");
+
+        // 模拟宿主可见但不在前台：悬浮条应卸掉 TOPMOST 并紧贴在宿主正上方（GW_HWNDPREV）
+        sync_overlay_zorder(overlay, host, false);
+        let ex_bg = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+        assert_eq!(ex_bg & WS_EX_TOPMOST as isize, 0, "后台态不应霸占 TOPMOST");
+        assert_eq!(
+            GetWindow(host, GW_HWNDPREV),
+            overlay,
+            "后台可见态悬浮条必须紧贴在宿主正上方 1 层"
+        );
+
+        DestroyWindow(overlay);
+        DestroyWindow(host);
+    }
+}
+
 fn create_window() -> io::Result<HWND> {
     let class = wide("CodexUsageOverlayNative");
     let module = unsafe { GetModuleHandleW(null()) };
@@ -910,7 +1190,7 @@ fn create_window() -> io::Result<HWND> {
     }
     let window = unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.as_ptr(),
             wide("正在读取 Codex 用量…").as_ptr(),
             WS_POPUP,
@@ -927,13 +1207,48 @@ fn create_window() -> io::Result<HWND> {
     if window.is_null() {
         Err(io::Error::last_os_error())
     } else {
+        glass_ui::apply_app_icon(window);
         Ok(window)
     }
+}
+
+fn present_layer(window: HWND, dpi: u32) -> bool {
+    let mut text = [0u16; 512];
+    let len = unsafe { GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32) };
+    glass_layer::present(window, dpi, &text[..len.max(0) as usize], HOVER.get())
 }
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            _ if tray::taskbar_created(msg) => 0,
+            tray::WM_TRAY => {
+                if matches!(lp as u32 & 0xffff, WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
+                    HIDDEN.set(false);
+                }
+                tray::handle_message(window, lp);
+                0
+            }
+            WM_OPEN_HUB => {
+                HIDDEN.set(false);
+                hub_panel::open(window, hub_panel::Tab::from_usize(wp));
+                0
+            }
+            backdrop::FRAME | backdrop::LOST => {
+                backdrop::message(window, msg, wp, lp);
+                0
+            }
+            WM_SIZE if tray::resident(window) && lp != 0 => {
+                bar::install_tooltips(window);
+                DefWindowProcW(window, msg, wp, lp)
+            }
+            WM_SHOWWINDOW if wp == 0 => {
+                TRACKING.set(false);
+                HOVER.set(None);
+                bar::PILL_HOVER.set(None);
+                backdrop::stop(window);
+                DefWindowProcW(window, msg, wp, lp)
+            }
             WM_RBUTTONUP => {
                 activate(window, bar::Action::Settings);
                 0
@@ -942,27 +1257,74 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 let mut rect: RECT = std::mem::zeroed();
                 GetClientRect(window, &mut rect);
                 let (x, y) = (lp as u16 as i16 as i32, (lp >> 16) as u16 as i16 as i32);
-                if let Some(action) =
-                    bar::Layout::new(rect, GetDpiForWindow(window)).action_at(x, y)
+                if let Some(action) = bar::Layout::new(rect, GetDpiForWindow(window)).action_at(x,y)
+                    .or_else(|| bar::pill_at(x, y).map(|_| bar::Action::Details))
                 {
                     activate(window, action);
                 }
                 0
             }
+            WM_MOUSEMOVE => {
+                if !TRACKING.get() {
+                    let mut event = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    TRACKING.set(TrackMouseEvent(&mut event) != 0);
+                }
+                let mut rect = std::mem::zeroed();
+                GetClientRect(window, &mut rect);
+                let x = lp as u16 as i16 as i32;
+                let y = (lp >> 16) as u16 as i16 as i32;
+                let hit = bar::Layout::new(rect, GetDpiForWindow(window)).action_at(x, y);
+                let pill = bar::pill_at(x, y);
+                let changed = bar::PILL_HOVER.replace(pill) != pill;
+                if HOVER.replace(hit) != hit || changed {
+                    backdrop::redraw(window);
+                }
+                0
+            }
+            windows_sys::Win32::UI::Controls::WM_MOUSELEAVE => {
+                TRACKING.set(false);
+                let pill = bar::PILL_HOVER.take();
+                if HOVER.take().is_some() || pill.is_some() {
+                    backdrop::redraw(window);
+                }
+                0
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+                backdrop::stop(window);
+                glass::system_changed(window);
+                DefWindowProcW(window, msg, wp, lp)
+            }
             WM_PAINT => {
                 let mut paint: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(window, &mut paint);
-                render_client(window, dc, GetDpiForWindow(window).max(96));
+                let dpi = GetDpiForWindow(window).max(96);
+                if !present_layer(window, dpi) {
+                    render_client(window, dc, dpi);
+                }
                 EndPaint(window, &paint);
                 0
             }
             WM_DESTROY => {
+                backdrop::reset(window);
+                glass_layer::clear(window);
                 PostQuitMessage(0);
                 0
             }
-            WM_CLOSE => {
-                QUIT_REASON.set("window-close");
-                DefWindowProcW(window, msg, wp, lp)
+            WM_CLOSE if tray::resident(window) => {
+                HIDDEN.set(true);
+                hub_panel::hide();
+                ShowWindow(window, SW_HIDE);
+                0
+            }
+            WM_EXIT_APP => {
+                QUIT_REASON.set("explicit-exit");
+                PostQuitMessage(0);
+                0
             }
             WM_ENDSESSION if wp != 0 => {
                 QUIT_REASON.set("session-end");
@@ -980,31 +1342,25 @@ fn render_client(window: HWND, dc: HDC, dpi: u32) {
         let len = GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32);
         let mut rect: RECT = std::mem::zeroed();
         GetClientRect(window, &mut rect);
-        bar::draw(dc, rect, dpi, &text[..len.max(0) as usize]);
+        bar::draw_hover(dc, rect, dpi, &text[..len.max(0) as usize], HOVER.get());
     }
 }
 
 fn activate(window: HWND, action: bar::Action) {
     match action {
-        bar::Action::Details => {
-            let mut buf = [0u16; 2048];
-            let len = unsafe {
-                GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize
-            };
-            panels::quota_details(
-                window,
-                &bar::details(&String::from_utf16_lossy(&buf[..len])),
-            );
+        bar::Action::Details | bar::Action::Analysis => {
+            hub_panel::open(window, hub_panel::Tab::Usage);
         }
         bar::Action::Refresh => {
             REFRESH.set(true);
             RADAR_REFRESH.set(true);
         }
         bar::Action::Settings => {
-            show_settings(window);
+            hub_panel::open(window, hub_panel::Tab::Settings);
         }
-        bar::Action::Downloads => updater_panel::open(window),
-        bar::Action::Analysis => show_analysis(window),
+        bar::Action::Downloads => {
+            hub_panel::open(window, hub_panel::Tab::Downloads);
+        }
     }
 }
 
@@ -1017,7 +1373,7 @@ fn draw_overlay(dc: HDC, bounds: RECT, mut rect: RECT, dpi: u32, text: &[u16]) {
             wide(settings.string("FontName", "Microsoft YaHei UI")),
             settings.string("Theme", "RainbowText") == "RainbowText",
             settings
-                .string("BottomCapsuleStyle", "SmallRoundedRectangle")
+                .string("BottomCapsuleStyle", "Rounded")
                 .to_owned(),
             settings.gradient_end(),
         )
@@ -1220,7 +1576,7 @@ fn draw_segments(
     }
 }
 
-const THEMES: [(&str, &str); 8] = [
+pub(crate) const THEMES: [(&str, &str); 9] = [
     ("RainbowText", "中性文字"),
     ("NeonBlue", "霓虹蓝"),
     ("FrostedGlass", "磨砂"),
@@ -1229,219 +1585,15 @@ const THEMES: [(&str, &str); 8] = [
     ("LightCard", "浅色"),
     ("Custom", "自定义色"),
     ("DarkCard", "深色卡片"),
+    (glass::THEME, "液态玻璃"),
 ];
 
-fn show_settings(owner: HWND) {
-    unsafe {
-        let name = wide("CodexOverlayNativeSettings");
-        let module = GetModuleHandleW(null());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(settings_proc),
-            hInstance: module,
-            lpszClassName: name.as_ptr(),
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-            ..std::mem::zeroed()
-        };
-        RegisterClassW(&class);
-        let opened = FindWindowW(name.as_ptr(), null());
-        if !opened.is_null() && GetWindow(opened, GW_OWNER) == owner {
-            SetForegroundWindow(opened);
-            return;
-        }
-        let mut position: RECT = std::mem::zeroed();
-        GetWindowRect(owner, &mut position);
-        let dpi = GetDpiForWindow(owner).max(96) as i32;
-        let scale = |value| value * dpi / 96;
-        let form = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            name.as_ptr(),
-            wide("Codex 用量设置").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            position.left,
-            position.bottom,
-            scale(350),
-            scale(560),
-            owner,
-            null_mut(),
-            module,
-            null(),
-        );
-        if form.is_null() {
-            return;
-        }
-        let add = |id: usize, caption: &str, x, y, width| {
-            CreateWindowExW(
-                0,
-                wide("BUTTON").as_ptr(),
-                wide(caption).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                scale(x),
-                scale(y),
-                scale(width),
-                scale(30),
-                form,
-                id as HMENU,
-                module,
-                null(),
-            );
-        };
-        for (index, (_, label)) in THEMES.iter().enumerate() {
-            add(
-                100 + index,
-                label,
-                12 + 106 * (index % 3) as i32,
-                12 + (index / 3) as i32 * 36,
-                98,
-            );
-        }
-        add(200, "字号 −", 12, 126, 98);
-        add(201, "字号 +", 118, 126, 98);
-        add(202, "立即刷新", 224, 126, 98);
-        add(210, "每 15 秒", 12, 166, 98);
-        add(211, "每 60 秒", 118, 166, 98);
-        add(212, "每 300 秒", 224, 166, 98);
-        let on = SETTINGS.with(|settings| settings.borrow().flag("ContextStripEnabled", false));
-        add(
-            220,
-            if on {
-                "关闭上下文"
-            } else {
-                "启用上下文"
-            },
-            12,
-            206,
-            98,
-        );
-        add(230, "每日用量", 118, 206, 98);
-        add(231, "更新管理", 224, 206, 98);
-        for index in 0..4 {
-            add(
-                300 + index,
-                &products::label(index),
-                12,
-                246 + index as i32 * 35,
-                310,
-            );
-        }
-        add(250, "顶部", 12, 390, 98);
-        add(251, "输入区旁", 118, 390, 98);
-        add(252, "输入区下方", 224, 390, 98);
-        add(253, "切换行数", 12, 430, 98);
-        add(254, "侧栏详情", 118, 430, 98);
-        add(255, "胶囊样式", 224, 430, 98);
-        add(256, "透明度 −", 12, 470, 98);
-        add(257, "透明度 +", 118, 470, 98);
-        add(258, "使用引导", 224, 470, 98);
-        ShowWindow(
-            form,
-            if cfg!(test) {
-                SW_SHOWNOACTIVATE
-            } else {
-                SW_SHOW
-            },
-        );
-    }
+#[allow(dead_code)]
+pub(crate) fn show_settings(owner: HWND) {
+    settings_panel::open(owner);
 }
 
-unsafe extern "system" fn settings_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_COMMAND {
-        let id = wp & 0xffff;
-        match id {
-            230 => {
-                show_analysis(window);
-                return 0;
-            }
-            231 => {
-                updater_panel::open(window);
-                return 0;
-            }
-            258 => {
-                panels::guide(window);
-                return 0;
-            }
-            _ => {}
-        }
-        SETTINGS.with(|settings| {
-            let mut settings = settings.borrow_mut();
-            match id {
-                100..=107 => settings.set("Theme", THEMES[id - 100].0),
-                200 | 201 => {
-                    let size = (settings.font_size() + if id == 200 { -0.5 } else { 0.5 })
-                        .clamp(6.0, 18.0);
-                    settings.set("FontSizeSettingsVersion", 2);
-                    settings.set("TitleBarFontSize", size);
-                }
-                210..=212 => {
-                    settings.set("RefreshSeconds", [15, 60, 300][id - 210]);
-                    REFRESH.set(true);
-                }
-                202 => REFRESH.set(true),
-                220 => {
-                    let enable = !settings.flag("ContextStripEnabled", false);
-                    settings.set("ContextStripEnabled", enable);
-                    unsafe {
-                        SetWindowTextW(
-                            GetDlgItem(window, 220),
-                            wide(if enable {
-                                "关闭上下文"
-                            } else {
-                                "启用上下文"
-                            })
-                            .as_ptr(),
-                        );
-                    }
-                }
-                250..=252 => settings.set(
-                    "DisplayPosition",
-                    ["TitleBar", "ComposerInside", "ComposerBelow"][id - 250],
-                ),
-                253 => {
-                    let next = if settings.string("ComposerInsideLayout", "OneLine") == "OneLine" {
-                        "TwoLines"
-                    } else {
-                        "OneLine"
-                    };
-                    settings.set("ComposerInsideLayout", next);
-                }
-                254 => {
-                    let stage = settings
-                        .string("SidebarContextStage", "2")
-                        .parse::<u8>()
-                        .unwrap_or(2)
-                        .min(2);
-                    settings.set("SidebarContextStage", (stage + 1) % 3);
-                }
-                255 => {
-                    let next = match settings.string("BottomCapsuleStyle", "SmallRoundedRectangle")
-                    {
-                        "SmallRoundedRectangle" => "TextOnly",
-                        "TextOnly" => "Rounded",
-                        _ => "SmallRoundedRectangle",
-                    };
-                    settings.set("BottomCapsuleStyle", next);
-                }
-                256 | 257 => {
-                    let step = if id == 256 { -5 } else { 5 };
-                    let percent = (i32::from(settings.opacity()) + step).clamp(35, 100);
-                    settings.set("OverlayOpacityPercent", percent);
-                }
-                300..=303 if !products::open_page(window, id - 300) => unsafe {
-                    SetWindowTextW(
-                        GetDlgItem(window, id as i32),
-                        wide("无法打开官方更新页面").as_ptr(),
-                    );
-                },
-                _ => {}
-            }
-        });
-        unsafe {
-            InvalidateRect(GetWindow(window, GW_OWNER), null(), 1);
-        }
-        return 0;
-    }
-    unsafe { DefWindowProcW(window, msg, wp, lp) }
-}
-
+#[allow(dead_code)]
 fn show_analysis(owner: HWND) {
     ANALYSIS.with(|slot| {
         if let Some(request) = slot.borrow().as_ref() {
@@ -1481,6 +1633,9 @@ fn show_analysis(owner: HWND) {
             );
             if form.is_null() {
                 return;
+            }
+            if let Some(material) = glass::current() {
+                material.frame(form);
             }
             let text = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
@@ -1539,6 +1694,9 @@ fn show_analysis(owner: HWND) {
 }
 
 unsafe extern "system" fn analysis_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result) = glass::panel(window, msg, wp) {
+        return result;
+    }
     if msg == WM_COMMAND && matches!(wp & 0xffff, 701..=703) {
         ANALYSIS.with(|slot| load_analysis(slot, wp & 0xffff));
         return 0;

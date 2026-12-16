@@ -2,6 +2,7 @@ use crate::OwnedHandle;
 use std::path::Path;
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName},
     System::{RemoteDesktop::ProcessIdToSessionId, Threading::*},
     UI::WindowsAndMessaging::*,
@@ -66,15 +67,58 @@ impl Desktop {
         unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
     }
 
+    // A session can contain windows launched under a different account.
+    // Keep both TokenUser buffers alive and aligned while comparing the SIDs.
+    pub fn same_user(&self) -> bool {
+        use windows_sys::Win32::Security::{
+            EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        fn user(process: HANDLE, storage: &mut [usize; 32]) -> Option<PSID> {
+            let mut token = std::ptr::null_mut();
+            let mut len = 0;
+            unsafe {
+                if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                    return None;
+                }
+                let token = OwnedHandle::new(token)?;
+                let info = storage.as_mut_ptr().cast::<TOKEN_USER>();
+                if GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    info.cast(),
+                    size_of_val(storage) as u32,
+                    &mut len,
+                ) == 0
+                {
+                    return None;
+                }
+                Some((*info).User.Sid)
+            }
+        }
+        let (mut local, mut target) = ([0; 32], [0; 32]);
+        match (
+            user(unsafe { GetCurrentProcess() }, &mut local),
+            user(self.process.0, &mut target),
+        ) {
+            (Some(a), Some(b)) => unsafe { EqualSid(a, b) != 0 },
+            _ => false,
+        }
+    }
+
     pub fn foreground_window(&self) -> Option<HWND> {
         self.visible_window(unsafe { GetForegroundWindow() })
     }
 
+    /// 查找宿主进程当前可见、未最小化且未被虚拟桌面隐藏（cloaked）的主窗口。
+    pub fn visible_main_window(&self) -> Option<HWND> {
+        select_window(self.pid, true)
+    }
+
     pub(super) fn visible_window(&self, window: HWND) -> Option<HWND> {
-        if window_pid(window) != Some(self.pid) || unsafe { IsIconic(window) } != 0 {
+        if window_pid(window) != Some(self.pid) {
             return None;
         }
-        Some(window)
+        available(window).then_some(window)
     }
 
     #[cfg(test)]
@@ -124,16 +168,29 @@ pub fn find() -> Option<Desktop> {
     result
 }
 
+fn available(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        IsIconic(window) == 0 && (DwmGetWindowAttribute(
+            window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), size_of::<u32>() as u32,
+        ) < 0 || cloaked == 0)
+    }
+}
+
 pub fn window_for(pid: u32) -> Option<HWND> {
+    select_window(pid, false)
+}
+
+fn select_window(pid: u32, require_available: bool) -> Option<HWND> {
     unsafe extern "system" fn visit(window: HWND, context: LPARAM) -> BOOL {
-        let context = unsafe { &mut *(context as *mut (u32, HWND)) };
-        if window_pid(window) == Some(context.0) {
+        let context = unsafe { &mut *(context as *mut (u32, HWND, bool)) };
+        if window_pid(window) == Some(context.0) && (!context.2 || available(window)) {
             context.1 = window;
             return 0;
         }
         1
     }
-    let mut context: (u32, HWND) = (pid, std::ptr::null_mut());
+    let mut context: (u32, HWND, bool) = (pid, std::ptr::null_mut(), require_available);
     unsafe {
         EnumWindows(Some(visit), (&raw mut context) as LPARAM);
     }

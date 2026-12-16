@@ -144,6 +144,7 @@ fn category(product: usize) -> String {
         0 => ("9PLM9XGG6VKS", "fdf7dba1-a7bc-4592-ad8e-04aa3b974675"),
         2 => ("9P6K58THS811", "4a6b0974-ca0c-4154-8da2-8166c30c009c"),
         3 => ("9PJSDV0VPK04", "98b94e11-5303-4222-8c4b-8e039b5f9d31"),
+        4 => ("9PPFK9B2FP5M", "20729fd0-dc58-4125-b374-faf14ca9675a"),
         _ => unreachable!(),
     };
     ["US", "CN"].into_iter().find_map(|market| {
@@ -194,7 +195,9 @@ pub fn discover(product: usize) -> io::Result<StoreAsset> {
     candidates
         .into_values()
         .max_by_key(|entry| (entry.version, entry.bundle, entry.exact_arch, entry.size))
-        .ok_or_else(|| error("未找到具有有效摘要的适用安装包"))
+        .ok_or_else(|| {
+            error("未从微软商店通道获取到公开离线安装包（可能需商店登录或区域受限，请点击「商店页」查看）")
+        })
 }
 
 fn collect(
@@ -290,7 +293,7 @@ fn package(document: &Document<'_>, family: &str, endpoint: &'static str) -> Opt
                 || !identity[4].eq_ignore_ascii_case(publisher)
                 || !full_name
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-~".contains(&byte))
             {
                 return None;
             }

@@ -23,14 +23,15 @@ enum Release {
 }
 
 pub fn parse_selection(value: &str) -> io::Result<Vec<usize>> {
+    let limit = products::count();
     let mut indices = value
         .split(',')
         .map(|id| {
             id.trim()
                 .parse::<usize>()
                 .ok()
-                .filter(|&id| id < 4)
-                .ok_or_else(|| io::Error::other("产品编号应在 0 到 3 之间"))
+                .filter(|&id| id < limit)
+                .ok_or_else(|| io::Error::other(format!("产品编号应在 0 到 {} 之间", limit - 1)))
         })
         .collect::<Result<Vec<_>, _>>()?;
     indices.sort_unstable();
@@ -43,8 +44,53 @@ fn version(version: [u16; 4]) -> String {
     format!("{a}.{b}.{c}.{d}")
 }
 
+/// 实时下载进度快照（供下载中心卡片绘制液态流光进度条与速率）。
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub bytes_per_sec: f64,
+}
+
+impl Progress {
+    pub fn percent(&self) -> Option<u8> {
+        let total = self.total.filter(|&t| t > 0)?;
+        Some(((self.downloaded.saturating_mul(100)) / total).min(100) as u8)
+    }
+
+    pub fn summary(&self) -> String {
+        let dl = format_bytes(self.downloaded);
+        let speed = if self.bytes_per_sec >= 1024.0 * 1024.0 {
+            format!("{:.1} MB/s", self.bytes_per_sec / (1024.0 * 1024.0))
+        } else if self.bytes_per_sec >= 1024.0 {
+            format!("{:.0} KB/s", self.bytes_per_sec / 1024.0)
+        } else {
+            format!("{:.0} B/s", self.bytes_per_sec)
+        };
+        if let Some(total) = self.total.filter(|&t| t > 0) {
+            let pct = self.percent().unwrap_or(0);
+            format!("{dl} / {} · {pct}% · {speed}", format_bytes(total))
+        } else {
+            format!("已下载 {dl} · {speed}")
+        }
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub struct Item {
     pub text: String,
+    pub remote_version: Option<String>,
     pub package: Option<Artifact>,
 }
 
@@ -213,7 +259,11 @@ fn claude_version(url: &Url, arch: &str) -> Option<[u16; 4]> {
     }
 }
 
-fn run(product: usize, destination: Option<&Path>) -> io::Result<Item> {
+pub fn run_with_progress(
+    product: usize,
+    destination: Option<&Path>,
+    mut on_progress: impl FnMut(Progress),
+) -> io::Result<Item> {
     let release = if product == 1 {
         claude()?
     } else {
@@ -224,38 +274,51 @@ fn run(product: usize, destination: Option<&Path>) -> io::Result<Item> {
         Release::Store(asset) => asset.version,
         Release::Claude { version, .. } => *version,
     };
+    let remote_str = version(remote);
     if products::installed(family)?.is_some_and(|installed| installed >= remote) {
         return Ok(Item {
-            text: format!("已是最新或更新版本（源 {}）", version(remote)),
+            text: format!("已是最新（源 {remote_str}）"),
+            remote_version: Some(remote_str),
             package: None,
         });
     }
     let Some(destination) = destination else {
         return Ok(Item {
-            text: format!("可用版本 {}", version(remote)),
+            text: format!("发现新版 {remote_str}"),
+            remote_version: Some(remote_str),
             package: None,
         });
     };
+    fs::create_dir_all(destination)?;
     let path = destination.canonicalize()?;
     let guid = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(io::Error::other)?;
     let work = path.join(format!("package-{guid:?}"));
     fs::create_dir(&work)?;
-    let result = download(release, family, &work);
+    let result = download(release, family, &work, &mut on_progress);
     if result.is_err() {
-        // The fresh directory never contains pre-existing user files. Leave it
-        // in place if something other than this transaction has written to it.
         let _ = fs::remove_dir(&work);
     }
     result.and_then(|file| {
         let sha256 = crate::switch_plan::fingerprint(&file)?;
+        let short_sha = &sha256[..sha256.len().min(12)];
         Ok(Item {
-            text: format!("下载并验证：{}", file.display()),
+            text: format!("已校验 SHA-256:{short_sha}… · {}", file.display()),
+            remote_version: Some(remote_str),
             package: Some(Artifact { path: file, sha256 }),
         })
     })
 }
 
-fn download(release: Release, family: &str, work: &Path) -> io::Result<PathBuf> {
+fn run(product: usize, destination: Option<&Path>) -> io::Result<Item> {
+    run_with_progress(product, destination, |_| {})
+}
+
+fn download(
+    release: Release,
+    family: &str,
+    work: &Path,
+    on_progress: &mut dyn FnMut(Progress),
+) -> io::Result<PathBuf> {
     let (mut url, expected, filename, remote) = match release {
         Release::Store(asset) => {
             let suffix = if asset.bundle { "msixbundle" } else { "msix" };
@@ -392,8 +455,13 @@ fn download(release: Release, family: &str, work: &Path) -> io::Result<PathBuf> 
         });
         match fetched {
             Ok(()) => {
+                on_progress(Progress {
+                    downloaded: size,
+                    total: Some(size),
+                    bytes_per_sec: 0.0,
+                });
                 let result = transaction(work, &filename, |partial| {
-                    transfer(cached.reader()?, partial, digest)?;
+                    transfer_with_progress(cached.reader()?, partial, digest, on_progress)?;
                     if fs::metadata(partial)?.len() != size {
                         return Err(io::Error::other("安装包大小与范围不符"));
                     }
@@ -411,7 +479,7 @@ fn download(release: Release, family: &str, work: &Path) -> io::Result<PathBuf> 
         }
     }
     transaction(work, &filename, |partial| {
-        transfer(response, partial, digest)?;
+        transfer_with_progress(response, partial, digest, on_progress)?;
         validate(partial)
     })
 }
@@ -432,13 +500,25 @@ fn transaction(
     Ok(final_path)
 }
 
-fn transfer(mut input: impl Read, path: &Path, expected: Option<(u64, &[u8])>) -> io::Result<()> {
+#[cfg(test)]
+fn transfer(input: impl Read, path: &Path, expected: Option<(u64, &[u8])>) -> io::Result<()> {
+    transfer_with_progress(input, path, expected, &mut |_| {})
+}
+
+fn transfer_with_progress(
+    mut input: impl Read,
+    path: &Path,
+    expected: Option<(u64, &[u8])>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> io::Result<()> {
     let max = expected.map_or(LIMIT, |(size, _)| size.min(LIMIT));
+    let expected_total = expected.map(|(size, _)| size);
     let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
     let (mut sha1, mut sha256) = (sha1::Sha1::new(), Sha256::new());
     let mut buffer = vec![0u8; 128 * 1024];
-    let mut total = 0;
+    let mut total = 0u64;
     let start = Instant::now();
+    let mut last_report = Instant::now();
     loop {
         let bytes = input.read(&mut buffer)?;
         if bytes == 0 {
@@ -451,7 +531,22 @@ fn transfer(mut input: impl Read, path: &Path, expected: Option<(u64, &[u8])>) -
         sha1.update(&buffer[..bytes]);
         sha256.update(&buffer[..bytes]);
         output.write_all(&buffer[..bytes])?;
+        if last_report.elapsed() >= Duration::from_millis(120) {
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            on_progress(Progress {
+                downloaded: total,
+                total: expected_total,
+                bytes_per_sec: total as f64 / elapsed,
+            });
+            last_report = Instant::now();
+        }
     }
+    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+    on_progress(Progress {
+        downloaded: total,
+        total: expected_total.or(Some(total)),
+        bytes_per_sec: total as f64 / elapsed,
+    });
     if total == 0 {
         return Err(io::Error::other("安装包为空"));
     }

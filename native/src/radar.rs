@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, Local, TimeDelta, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use serde_json::Value;
 use std::{
     ffi::c_void,
@@ -177,8 +177,8 @@ fn parse(feed: &Value, now: DateTime<Utc>) -> Option<Signal> {
             }
             match signal["kind"].as_str()? {
                 "reset_completed"
-                    if announced.with_timezone(&Local).date_naive()
-                        == now.with_timezone(&Local).date_naive() =>
+                    if announced.with_timezone(&crate::glass_ui::cst_offset()).date_naive()
+                        == now.with_timezone(&crate::glass_ui::cst_offset()).date_naive() =>
                 {
                     Some((
                         announced,

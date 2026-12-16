@@ -193,6 +193,10 @@ fn create(owner: HWND, title: &str, button: &str, action: usize, framed: bool) -
         if window.is_null() {
             return window;
         }
+        crate::glass_ui::apply_app_icon(window);
+        if let Some(material) = glass::current() {
+            material.frame(window);
+        }
         child(window, "STATIC", "", 1);
         if action != 0 {
             child(window, "BUTTON", button, action);
@@ -240,12 +244,13 @@ pub fn details(owner: HWND, content: &str) {
     );
 }
 
+#[allow(dead_code)]
 pub fn quota_details(owner: HWND, content: &str) {
     show_details(
         owner,
         content,
         "额度详情",
-        "额度显示为剩余量。时间为本机时间。",
+        "额度显示为剩余量。时间已按东八区 (UTC+8) 格式化。",
         520,
     );
 }
@@ -490,6 +495,9 @@ unsafe fn guide_page(window: HWND, page: usize) {
 }
 
 unsafe extern "system" fn proc(window: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result) = glass::panel(window, message, wp) {
+        return result;
+    }
     unsafe {
         if message == WM_COMMAND {
             match wp & 0xffff {

@@ -103,7 +103,9 @@ pub fn native(days: u64) -> Result<String, &'static str> {
             .collect::<Vec<_>>()
             .join("\r\n\r\n")
     });
-    Ok(format!("{start} 至 {end}（UTC）\r\n\r\n{report}"))
+    // The service returns whole UTC days. Show their exact East Asia interval.
+    let until = end.succ_opt().ok_or("无效的统计日期")?;
+    Ok(format!("{start} 08:00 至 {until} 08:00 前（UTC+8）\r\n\r\n{report}"))
 }
 
 fn read_route(

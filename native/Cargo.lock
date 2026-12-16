@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "codex-usage-overlay-native"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "base64",
  "chrono",
